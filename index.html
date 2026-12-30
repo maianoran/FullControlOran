@@ -26,7 +26,15 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
     import { getAnalytics } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-analytics.js";
     import { 
+      getAuth, 
+      onAuthStateChanged, 
+      signInAnonymously 
+    } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+    import { 
+      initializeFirestore,
       getFirestore, 
+      persistentLocalCache,
+      persistentMultipleTabManager,
       collection, 
       onSnapshot, 
       doc, 
@@ -54,16 +62,50 @@
       password: 'luna2026'
     };
 
-    const app = initializeApp(firebaseConfig);
-    const analytics = getAnalytics(app);
-    const db = getFirestore(app);
+    const PENDING_OPS_KEY = 'caja_pending_ops_v1';
 
-    const { useState, useEffect } = React;
+    const app = initializeApp(firebaseConfig);
+    try { getAnalytics(app); } catch (_) {}
+
+    const auth = getAuth(app);
+
+    let db;
+    try {
+      db = initializeFirestore(app, {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager()
+        })
+      });
+    } catch (_) {
+      db = getFirestore(app);
+    }
+
+    function loadPendingOps() {
+      try {
+        const raw = localStorage.getItem(PENDING_OPS_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function savePendingOps(ops) {
+      try {
+        localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(ops));
+      } catch (_) {}
+    }
+
+    const { useState, useEffect, useCallback } = React;
 
     function App() {
       const [users, setUsers] = useState([ADMIN_USER]);
       const [cajas, setCajas] = useState([]);
       const [firestoreError, setFirestoreError] = useState(null);
+      const [authReady, setAuthReady] = useState(false);
+      const [authUser, setAuthUser] = useState(null);
+      const [pendingOps, setPendingOps] = useState(() => loadPendingOps());
+      const [syncTick, setSyncTick] = useState(0);
 
       const [currentUser, setCurrentUser] = useState(null);
       const [screen, setScreen] = useState('login'); 
@@ -116,12 +158,103 @@
 
       const hoyISO = new Date().toISOString().split('T')[0];
 
+      const enqueuePendingOp = useCallback((op) => {
+        setPendingOps((prev) => {
+          const filtered = prev.filter((item) => !(item.col === op.col && item.docId === op.docId));
+          const next = [...filtered, { ...op, queuedAt: Date.now() }];
+          savePendingOps(next);
+          return next;
+        });
+      }, []);
+
+      const ensureFirebaseAuth = useCallback(async () => {
+        if (auth.currentUser) return auth.currentUser;
+        try {
+          const cred = await signInAnonymously(auth);
+          return cred.user;
+        } catch (err) {
+          console.warn("Auth anónimo no disponible o bloqueado:", err?.code || err);
+          return null;
+        }
+      }, []);
+
+      const flushPendingOps = useCallback(async () => {
+        const currentOps = loadPendingOps();
+        if (currentOps.length === 0) return;
+
+        await ensureFirebaseAuth();
+        const remaining = [];
+
+        for (const op of currentOps) {
+          try {
+            const ref = doc(db, op.col, op.docId);
+            if (op.type === 'set') {
+              await setDoc(ref, op.data);
+            } else if (op.type === 'delete') {
+              await deleteDoc(ref);
+            }
+          } catch (err) {
+            remaining.push(op);
+          }
+        }
+
+        savePendingOps(remaining);
+        setPendingOps(remaining);
+        if (remaining.length === 0) {
+          setFirestoreError(null);
+        }
+      }, [ensureFirebaseAuth]);
+
+      // 0. Sesión Firebase Auth (puente para reglas que exigen request.auth != null)
+      useEffect(() => {
+        let active = true;
+        const unsubAuth = onAuthStateChanged(auth, async (user) => {
+          if (!active) return;
+          setAuthUser(user || null);
+          if (!user) {
+            await ensureFirebaseAuth();
+          }
+          setAuthReady(true);
+        });
+
+        return () => {
+          active = false;
+          unsubAuth();
+        };
+      }, [ensureFirebaseAuth]);
+
+      const persistDocWithFallback = useCallback(async (col, docId, type, data = null) => {
+        await ensureFirebaseAuth();
+        const ref = doc(db, col, docId);
+        try {
+          if (type === 'set') {
+            await setDoc(ref, data);
+          } else {
+            await deleteDoc(ref);
+          }
+          setFirestoreError(null);
+          return { synced: true, permissionDenied: false };
+        } catch (err) {
+          const isPermDenied = err?.code === 'permission-denied';
+          if (isPermDenied) {
+            enqueuePendingOp({ col, docId, type, data });
+            setFirestoreError("Firestore (permission-denied): modo sin conexión/permisos; acceso local activo (cambios en cola).");
+            return { synced: false, permissionDenied: true, code: err.code };
+          }
+          throw err;
+        }
+      }, [enqueuePendingOp, ensureFirebaseAuth]);
+
       // 1. ESCUCHA EN TIEMPO REAL DE USUARIOS DESDE FIRESTORE
       useEffect(() => {
+        if (!authReady) return;
+
         const unsubUsers = onSnapshot(
           collection(db, "caja_users"),
           (snapshot) => {
-            setFirestoreError(null);
+            if (loadPendingOps().length === 0) {
+              setFirestoreError(null);
+            }
             const byDni = new Map();
 
             snapshot.docs.forEach((d) => {
@@ -142,15 +275,17 @@
           (err) => {
             console.error("Error leyendo caja_users:", err.code, err.message);
             setFirestoreError(`Firestore (${err.code}): modo sin conexión/permisos; acceso local activo.`);
-            setUsers([ADMIN_USER]);
+            setUsers((prev) => (prev.length > 0 ? prev : [ADMIN_USER]));
           }
         );
 
         return () => unsubUsers();
-      }, []);
+      }, [authReady, authUser, syncTick]);
 
       // 2. ESCUCHA EN TIEMPO REAL DE CAJAS DESDE FIRESTORE
       useEffect(() => {
+        if (!authReady) return;
+
         const unsubCajas = onSnapshot(
           collection(db, "caja_registros"),
           (snapshot) => {
@@ -160,11 +295,14 @@
           },
           (err) => {
             console.error("Error leyendo caja_registros:", err.code, err.message);
+            if (err.code === 'permission-denied') {
+              setFirestoreError("Firestore (permission-denied): modo sin conexión/permisos; acceso local activo.");
+            }
           }
         );
 
         return () => unsubCajas();
-      }, []);
+      }, [authReady, authUser, syncTick]);
 
       const handleRegister = async (e) => {
         e.preventDefault();
@@ -197,9 +335,17 @@
         };
 
         try {
-          await setDoc(doc(db, "caja_users", newUser.dni), newUser);
+          const res = await persistDocWithFallback("caja_users", newUser.dni, "set", newUser);
+          setUsers((prev) => {
+            const map = new Map(prev.map(u => [u.dni, u]));
+            map.set(newUser.dni, newUser);
+            return Array.from(map.values());
+          });
           setCurrentUser(newUser);
           setScreen('cajero');
+          if (!res.synced) {
+            alert('Cuenta creada en modo local. Quedó en cola hasta que Firestore permita escritura.');
+          }
         } catch (err) {
           console.error("Error registrando usuario:", err);
           alert(`No se pudo guardar el usuario en Firestore (${err.code || 'error'}).`);
@@ -242,12 +388,22 @@
 
         try {
           if (editingUser.originalDni && editingUser.originalDni !== updatedUser.dni) {
-            await deleteDoc(doc(db, "caja_users", editingUser.originalDni));
+            await persistDocWithFallback("caja_users", editingUser.originalDni, "delete");
           }
 
-          await setDoc(doc(db, "caja_users", updatedUser.dni), updatedUser);
+          const res = await persistDocWithFallback("caja_users", updatedUser.dni, "set", updatedUser);
+          setUsers((prev) => {
+            const map = new Map(prev.map(u => [u.dni, u]));
+            if (editingUser.originalDni && editingUser.originalDni !== updatedUser.dni) {
+              map.delete(editingUser.originalDni);
+            }
+            map.set(updatedUser.dni, updatedUser);
+            return Array.from(map.values());
+          });
           setEditingUser(null);
-          alert('Datos del cajero actualizados correctamente.');
+          alert(res.synced
+            ? 'Datos del cajero actualizados correctamente.'
+            : 'Actualizado en local; quedó en cola por permisos de Firestore.');
         } catch (err) {
           console.error("Error actualizando usuario:", err);
           alert(`Error al actualizar (${err.code || 'error'}).`);
@@ -262,7 +418,8 @@
         }
         if (window.confirm(`¿Estás seguro de eliminar al cajero ${userToDelete?.nombre || ''} ${userToDelete?.apellido || ''}?`)) {
           try {
-            await deleteDoc(doc(db, "caja_users", dni));
+            await persistDocWithFallback("caja_users", dni, "delete");
+            setUsers((prev) => prev.filter(u => u.dni !== dni));
           } catch (err) {
             console.error("Error eliminando usuario:", err);
             alert(`Error al eliminar (${err.code || 'error'}).`);
@@ -324,9 +481,16 @@
         };
 
         try {
-          await setDoc(doc(db, "caja_registros", cajaFinalizada.id.toString()), cajaFinalizada);
+          const res = await persistDocWithFallback("caja_registros", cajaFinalizada.id.toString(), "set", cajaFinalizada);
+          setCajas((prev) => {
+            const next = [cajaFinalizada, ...prev.filter(c => c.id !== cajaFinalizada.id)];
+            next.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
+            return next;
+          });
           setCajaActiva(cajaFinalizada);
-          alert('Caja cerrada con éxito y sincronizada en tiempo real.');
+          alert(res.synced
+            ? 'Caja cerrada con éxito y sincronizada en tiempo real.'
+            : 'Caja cerrada en local; quedó pendiente de sincronizar por permission-denied.');
         } catch (err) {
           console.error("Error cerrando caja:", err);
           alert(`No se pudo sincronizar el cierre en Firestore (${err.code || 'error'}).`);
@@ -411,8 +575,15 @@
         };
 
         try {
-          await setDoc(doc(db, "caja_registros", nuevaCajaAnterior.id.toString()), nuevaCajaAnterior);
-          alert('Caja del período anterior cargada y sincronizada correctamente.');
+          const res = await persistDocWithFallback("caja_registros", nuevaCajaAnterior.id.toString(), "set", nuevaCajaAnterior);
+          setCajas((prev) => {
+            const next = [nuevaCajaAnterior, ...prev.filter(c => c.id !== nuevaCajaAnterior.id)];
+            next.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
+            return next;
+          });
+          alert(res.synced
+            ? 'Caja del período anterior cargada y sincronizada correctamente.'
+            : 'Caja guardada en local; quedó pendiente por permission-denied.');
           setCajaAnteriorForm({
             fecha: '',
             horaApertura: '08:00',
@@ -438,7 +609,8 @@
         const confirmar = window.confirm('¿Estás seguro de que querés eliminar esta caja? Esta acción afectará a todos los dispositivos.');
         if (confirmar) {
           try {
-            await deleteDoc(doc(db, "caja_registros", id.toString()));
+            await persistDocWithFallback("caja_registros", id.toString(), "delete");
+            setCajas((prev) => prev.filter(c => c.id !== id));
             if (cajaActiva && cajaActiva.id === id) {
               setCajaActiva(null);
             }
@@ -533,8 +705,23 @@
           {/* Main Content */}
           <main className="flex-grow p-4 max-w-5xl mx-auto w-full">
             {firestoreError && (
-              <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-xl text-xs mb-4 print:hidden">
-                <i className="fa-solid fa-triangle-exclamation me-1.5"></i> {firestoreError}
+              <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-xl text-xs mb-4 print:hidden flex flex-wrap items-center justify-between gap-3">
+                <span>
+                  <i className="fa-solid fa-triangle-exclamation me-1.5"></i> {firestoreError}
+                  {pendingOps.length > 0 && (
+                    <strong className="ms-2 text-amber-300">({pendingOps.length} pendiente{pendingOps.length === 1 ? '' : 's'})</strong>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await flushPendingOps();
+                    setSyncTick((t) => t + 1);
+                  }}
+                  className="bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 border border-amber-400/40 px-3 py-1 rounded-lg font-semibold transition"
+                >
+                  Reintentar sync
+                </button>
               </div>
             )}
 
