@@ -23,7 +23,6 @@
   <div id="root"></div>
 
   <script type="text/babel" data-type="module">
-    // Importación de módulos de Firebase desde CDN para uso directo en navegador
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
     import { getAnalytics } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-analytics.js";
     import { 
@@ -35,7 +34,6 @@
       deleteDoc 
     } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
-    // Tu configuración oficial de Firebase Web App
     const firebaseConfig = {
       apiKey: "AIzaSyCrgw-ZthC3eP6E-whl0WhlLb2Q4UbHZLY",
       authDomain: "fullcontroloran.firebaseapp.com",
@@ -46,33 +44,26 @@
       measurementId: "G-R5Z6HSXQH6"
     };
 
-    // Inicializar Firebase, Analytics y Firestore Database
+    const ADMIN_USER = {
+      dni: '31093372',
+      nombre: 'Ernesto',
+      apellido: 'Luna',
+      email: 'admin@local.com',
+      celular: '3878625223',
+      role: 'admin',
+      password: 'luna2026'
+    };
+
     const app = initializeApp(firebaseConfig);
     const analytics = getAnalytics(app);
     const db = getFirestore(app);
 
     const { useState, useEffect } = React;
 
-    const getAyerISO = () => {
-      const d = new Date();
-      d.setDate(d.getDate() - 1);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    };
-
-    const getHoyISO = () => {
-      const d = new Date();
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    };
-
     function App() {
-      const [users, setUsers] = useState([]);
+      const [users, setUsers] = useState([ADMIN_USER]);
       const [cajas, setCajas] = useState([]);
+      const [firestoreError, setFirestoreError] = useState(null);
 
       const [currentUser, setCurrentUser] = useState(null);
       const [screen, setScreen] = useState('login'); 
@@ -100,20 +91,22 @@
       const [nuevoGastoDesc, setNuevoGastoDesc] = useState('');
       const [nuevoGastoMonto, setNuevoGastoMonto] = useState('');
 
-      // Estado exclusivo para cierre retroactivo del Administrador
-      const [retroForm, setRetroForm] = useState({
-        responsableDni: '',
-        fechaISO: getAyerISO(),
+      // Estado para carga manual de caja de día anterior (solo Admin)
+      const [showCargaAnterior, setShowCargaAnterior] = useState(false);
+      const [cajaAnteriorForm, setCajaAnteriorForm] = useState({
+        fecha: '',
         horaApertura: '08:00',
         horaCierre: '20:00',
+        responsableDni: '',
+        responsableManual: '',
         efectivo: 0,
         mpQr: 0,
         appYpf: 0,
         posnetMp: 0
       });
-      const [retroGastos, setRetroGastos] = useState([]);
-      const [retroGastoDesc, setRetroGastoDesc] = useState('');
-      const [retroGastoMonto, setRetroGastoMonto] = useState('');
+      const [gastosAnteriores, setGastosAnteriores] = useState([]);
+      const [gastoAntDesc, setGastoAntDesc] = useState('');
+      const [gastoAntMonto, setGastoAntMonto] = useState('');
 
       const [filtroUsuario, setFiltroUsuario] = useState('');
       const [fechaDesde, setFechaDesde] = useState('');
@@ -121,55 +114,64 @@
       const [periodoAcceso, setPeriodoAcceso] = useState('todos'); 
       const [adminSubTab, setAdminSubTab] = useState('cajas'); 
 
+      const hoyISO = new Date().toISOString().split('T')[0];
+
       // 1. ESCUCHA EN TIEMPO REAL DE USUARIOS DESDE FIRESTORE
       useEffect(() => {
-        const unsubUsers = onSnapshot(collection(db, "caja_users"), (snapshot) => {
-          let list = snapshot.docs.map(doc => doc.data());
-          
-          const adminData = {
-            dni: '31093372', 
-            nombre: 'Ernesto', 
-            apellido: 'Luna', 
-            email: 'admin@local.com', 
-            celular: '3878625223', 
-            role: 'admin',
-            password: 'luna2026' 
-          };
+        const unsubUsers = onSnapshot(
+          collection(db, "caja_users"),
+          (snapshot) => {
+            setFirestoreError(null);
+            const byDni = new Map();
 
-          const adminIndex = list.findIndex(u => u.role === 'admin');
-          if (adminIndex !== -1) {
-            list[adminIndex] = adminData;
-          } else {
-            list.push(adminData);
+            snapshot.docs.forEach((d) => {
+              const u = d.data();
+              const dniClean = String(u?.dni || d.id || '').trim();
+              if (dniClean) {
+                byDni.set(dniClean, {
+                  ...u,
+                  dni: dniClean,
+                  password: String(u?.password || '').trim()
+                });
+              }
+            });
+
+            byDni.set(ADMIN_USER.dni, ADMIN_USER);
+            setUsers(Array.from(byDni.values()));
+          },
+          (err) => {
+            console.error("Error leyendo caja_users:", err.code, err.message);
+            setFirestoreError(`Firestore (${err.code}): modo sin conexión/permisos; acceso local activo.`);
+            setUsers([ADMIN_USER]);
           }
-          setUsers(list);
-        });
+        );
 
         return () => unsubUsers();
       }, []);
 
-      // Seleccionar por defecto el primer responsable disponible en el formulario retroactivo
-      useEffect(() => {
-        if (users.length > 0 && !retroForm.responsableDni) {
-          const primerCajero = users.find(u => u.role !== 'admin') || users[0];
-          setRetroForm(prev => ({ ...prev, responsableDni: primerCajero.dni }));
-        }
-      }, [users, retroForm.responsableDni]);
-
       // 2. ESCUCHA EN TIEMPO REAL DE CAJAS DESDE FIRESTORE
       useEffect(() => {
-        const unsubCajas = onSnapshot(collection(db, "caja_registros"), (snapshot) => {
-          const listCajas = snapshot.docs.map(doc => doc.data());
-          listCajas.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
-          setCajas(listCajas);
-        });
+        const unsubCajas = onSnapshot(
+          collection(db, "caja_registros"),
+          (snapshot) => {
+            const listCajas = snapshot.docs.map(doc => doc.data());
+            listCajas.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
+            setCajas(listCajas);
+          },
+          (err) => {
+            console.error("Error leyendo caja_registros:", err.code, err.message);
+          }
+        );
 
         return () => unsubCajas();
       }, []);
 
       const handleRegister = async (e) => {
         e.preventDefault();
-        if (!regForm.dni || !regForm.nombre || !regForm.apellido || !regForm.password) {
+        const dniClean = regForm.dni.trim();
+        const passClean = regForm.password.trim();
+
+        if (!dniClean || !regForm.nombre.trim() || !regForm.apellido.trim() || !passClean) {
           alert('Por favor completá todos los campos obligatorios');
           return;
         }
@@ -179,36 +181,49 @@
           return;
         }
 
-        if (users.some(u => u.dni === regForm.dni.trim())) {
+        if (users.some(u => String(u.dni).trim() === dniClean)) {
           alert('El DNI ya se encuentra registrado');
           return;
         }
         
         const newUser = { 
-          nombre: regForm.nombre,
-          apellido: regForm.apellido,
-          email: regForm.email,
-          celular: regForm.celular,
-          dni: regForm.dni.trim(), 
-          password: regForm.password,
+          nombre: regForm.nombre.trim(),
+          apellido: regForm.apellido.trim(),
+          email: regForm.email.trim(),
+          celular: regForm.celular.trim(),
+          dni: dniClean, 
+          password: passClean,
           role: 'cajero' 
         };
 
-        await setDoc(doc(db, "caja_users", newUser.dni), newUser);
-        setCurrentUser(newUser);
-        setScreen('cajero');
+        try {
+          await setDoc(doc(db, "caja_users", newUser.dni), newUser);
+          setCurrentUser(newUser);
+          setScreen('cajero');
+        } catch (err) {
+          console.error("Error registrando usuario:", err);
+          alert(`No se pudo guardar el usuario en Firestore (${err.code || 'error'}).`);
+        }
       };
 
       const handleLogin = (e) => {
         e.preventDefault();
-        const user = users.find(u => u.dni === loginForm.dni.trim());
-        
+        const dniInput = loginForm.dni.trim();
+        const passInput = loginForm.password.trim();
+
+        if (dniInput === ADMIN_USER.dni && passInput === ADMIN_USER.password) {
+          setCurrentUser(ADMIN_USER);
+          setScreen('admin');
+          return;
+        }
+
+        const user = users.find(u => String(u.dni).trim() === dniInput);
         if (!user) {
           alert('DNI no encontrado. Verificá el número o registrate.');
           return;
         }
 
-        if (user.password !== loginForm.password) {
+        if (String(user.password).trim() !== passInput) {
           alert('Contraseña incorrecta.');
           return;
         }
@@ -221,16 +236,22 @@
         e.preventDefault();
         const updatedUser = {
           ...editingUser,
-          dni: editingUser.dni.trim()
+          dni: String(editingUser.dni).trim(),
+          password: String(editingUser.password).trim()
         };
 
-        if (editingUser.originalDni !== updatedUser.dni) {
-          await deleteDoc(doc(db, "caja_users", editingUser.originalDni));
-        }
+        try {
+          if (editingUser.originalDni && editingUser.originalDni !== updatedUser.dni) {
+            await deleteDoc(doc(db, "caja_users", editingUser.originalDni));
+          }
 
-        await setDoc(doc(db, "caja_users", updatedUser.dni), updatedUser);
-        setEditingUser(null);
-        alert('Datos del cajero actualizados correctamente.');
+          await setDoc(doc(db, "caja_users", updatedUser.dni), updatedUser);
+          setEditingUser(null);
+          alert('Datos del cajero actualizados correctamente.');
+        } catch (err) {
+          console.error("Error actualizando usuario:", err);
+          alert(`Error al actualizar (${err.code || 'error'}).`);
+        }
       };
 
       const eliminarUsuario = async (dni) => {
@@ -239,8 +260,13 @@
           alert('No podés eliminar la cuenta de Administrador.');
           return;
         }
-        if (window.confirm(`¿Estás seguro de eliminar al cajero ${userToDelete.nombre} ${userToDelete.apellido}?`)) {
-          await deleteDoc(doc(db, "caja_users", dni));
+        if (window.confirm(`¿Estás seguro de eliminar al cajero ${userToDelete?.nombre || ''} ${userToDelete?.apellido || ''}?`)) {
+          try {
+            await deleteDoc(doc(db, "caja_users", dni));
+          } catch (err) {
+            console.error("Error eliminando usuario:", err);
+            alert(`Error al eliminar (${err.code || 'error'}).`);
+          }
         }
       };
 
@@ -264,8 +290,9 @@
       };
 
       const agregarGasto = () => {
-        if (!nuevoGastoDesc || !nuevoGastoMonto || parseFloat(nuevoGastoMonto) <= 0) return;
-        setGastos([...gastos, { id: Date.now(), concepto: nuevoGastoDesc, monto: parseFloat(nuevoGastoMonto) }]);
+        const montoNum = parseFloat(nuevoGastoMonto);
+        if (!nuevoGastoDesc.trim() || Number.isNaN(montoNum) || montoNum <= 0) return;
+        setGastos([...gastos, { id: Date.now(), concepto: nuevoGastoDesc.trim(), monto: montoNum }]);
         setNuevoGastoDesc('');
         setNuevoGastoMonto('');
       };
@@ -276,13 +303,19 @@
 
       const cerrarCaja = async () => {
         const ahora = new Date();
-        const totalIngresos = Number(ingresos.efectivo) + Number(ingresos.mpQr) + Number(ingresos.appYpf) + Number(ingresos.posnetMp);
-        const totalGastos = gastos.reduce((sum, g) => sum + g.monto, 0);
+        const ingresosNum = {
+          efectivo: Number(ingresos.efectivo) || 0,
+          mpQr: Number(ingresos.mpQr) || 0,
+          appYpf: Number(ingresos.appYpf) || 0,
+          posnetMp: Number(ingresos.posnetMp) || 0
+        };
+        const totalIngresos = ingresosNum.efectivo + ingresosNum.mpQr + ingresosNum.appYpf + ingresosNum.posnetMp;
+        const totalGastos = gastos.reduce((sum, g) => sum + (Number(g.monto) || 0), 0);
         
         const cajaFinalizada = {
           ...cajaActiva,
           horaCierre: ahora.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
-          ingresos: { ...ingresos },
+          ingresos: ingresosNum,
           gastos: [...gastos],
           totalIngresos,
           totalGastos,
@@ -290,111 +323,135 @@
           estado: 'cerrada'
         };
 
-        await setDoc(doc(db, "caja_registros", cajaFinalizada.id.toString()), cajaFinalizada);
-        setCajaActiva(cajaFinalizada);
-        alert('Caja cerrada con éxito y sincronizada en tiempo real.');
+        try {
+          await setDoc(doc(db, "caja_registros", cajaFinalizada.id.toString()), cajaFinalizada);
+          setCajaActiva(cajaFinalizada);
+          alert('Caja cerrada con éxito y sincronizada en tiempo real.');
+        } catch (err) {
+          console.error("Error cerrando caja:", err);
+          alert(`No se pudo sincronizar el cierre en Firestore (${err.code || 'error'}).`);
+        }
       };
 
-      // Funciones exclusivas del Administrador para cargar días anteriores
-      const agregarRetroGasto = () => {
-        if (currentUser?.role !== 'admin') return;
-        if (!retroGastoDesc || !retroGastoMonto || parseFloat(retroGastoMonto) <= 0) return;
-        setRetroGastos([
-          ...retroGastos,
-          { id: Date.now() + Math.random(), concepto: retroGastoDesc, monto: parseFloat(retroGastoMonto) }
+      // Funciones para carga de caja de día anterior (Exclusivo Admin)
+      const agregarGastoAnterior = () => {
+        const montoNum = parseFloat(gastoAntMonto);
+        if (!gastoAntDesc.trim() || Number.isNaN(montoNum) || montoNum <= 0) return;
+        setGastosAnteriores([
+          ...gastosAnteriores,
+          { id: Date.now() + Math.floor(Math.random() * 1000), concepto: gastoAntDesc.trim(), monto: montoNum }
         ]);
-        setRetroGastoDesc('');
-        setRetroGastoMonto('');
+        setGastoAntDesc('');
+        setGastoAntMonto('');
       };
 
-      const eliminarRetroGasto = (id) => {
-        if (currentUser?.role !== 'admin') return;
-        setRetroGastos(retroGastos.filter(g => g.id !== id));
+      const eliminarGastoAnterior = (id) => {
+        setGastosAnteriores(gastosAnteriores.filter(g => g.id !== id));
       };
 
-      const handleGuardarCierreAnterior = async (e) => {
+      const handleGuardarCajaAnterior = async (e) => {
         e.preventDefault();
         if (currentUser?.role !== 'admin') {
-          alert('Acceso denegado: solo el Administrador puede cargar cierres de días anteriores.');
+          alert('Solo el Administrador puede cargar cajas de días anteriores.');
+          return;
+        }
+        if (!cajaAnteriorForm.fecha) {
+          alert('Por favor seleccioná la fecha correspondiente.');
           return;
         }
 
-        if (!retroForm.responsableDni) {
-          alert('Seleccioná el responsable de la caja.');
-          return;
+        let nombreResponsable = '';
+        let dniResponsable = '';
+
+        if (cajaAnteriorForm.responsableDni === '__manual__') {
+          if (!cajaAnteriorForm.responsableManual.trim()) {
+            alert('Por favor ingresá el nombre del responsable.');
+            return;
+          }
+          nombreResponsable = cajaAnteriorForm.responsableManual.trim();
+          dniResponsable = 'Manual';
+        } else {
+          const userSel = users.find(u => u.dni === cajaAnteriorForm.responsableDni);
+          if (!userSel) {
+            alert('Por favor seleccioná el responsable del turno.');
+            return;
+          }
+          nombreResponsable = `${userSel.nombre} ${userSel.apellido}`;
+          dniResponsable = userSel.dni;
         }
 
-        if (!retroForm.fechaISO || retroForm.fechaISO >= getHoyISO()) {
-          alert('Seleccioná una fecha anterior al día de hoy.');
-          return;
-        }
+        const [anio, mes, dia] = cajaAnteriorForm.fecha.split('-').map(Number);
+        const [hAp, mAp] = (cajaAnteriorForm.horaApertura || '08:00').split(':').map(Number);
+        const fechaObj = new Date(anio, mes - 1, dia, hAp || 12, mAp || 0, 0);
 
-        const responsable = users.find(u => u.dni === retroForm.responsableDni);
-        if (!responsable) {
-          alert('El responsable seleccionado no es válido.');
-          return;
-        }
-
-        const [anio, mes, dia] = retroForm.fechaISO.split('-').map(Number);
-        const [hCierre, mCierre] = (retroForm.horaCierre || '20:00').split(':').map(Number);
-        const fechaObj = new Date(anio, mes - 1, dia, hCierre || 20, mCierre || 0, 0);
-
-        const ingresosRetro = {
-          efectivo: Number(retroForm.efectivo || 0),
-          mpQr: Number(retroForm.mpQr || 0),
-          appYpf: Number(retroForm.appYpf || 0),
-          posnetMp: Number(retroForm.posnetMp || 0)
+        const ingresosNum = {
+          efectivo: Number(cajaAnteriorForm.efectivo) || 0,
+          mpQr: Number(cajaAnteriorForm.mpQr) || 0,
+          appYpf: Number(cajaAnteriorForm.appYpf) || 0,
+          posnetMp: Number(cajaAnteriorForm.posnetMp) || 0
         };
+        const totalIngresos = ingresosNum.efectivo + ingresosNum.mpQr + ingresosNum.appYpf + ingresosNum.posnetMp;
+        const totalGastos = gastosAnteriores.reduce((sum, g) => sum + (Number(g.monto) || 0), 0);
 
-        const totalIngresos = ingresosRetro.efectivo + ingresosRetro.mpQr + ingresosRetro.appYpf + ingresosRetro.posnetMp;
-        const totalGastos = retroGastos.reduce((sum, g) => sum + Number(g.monto || 0), 0);
-        const idRegistro = fechaObj.getTime();
-
-        const cajaRetroactiva = {
-          id: idRegistro,
-          usuario: `${responsable.nombre} ${responsable.apellido}`,
-          dni: responsable.dni,
+        const nuevaCajaAnterior = {
+          id: Date.now(),
+          usuario: nombreResponsable,
+          dni: dniResponsable,
           fecha: fechaObj.toLocaleDateString('es-AR'),
           timestamp: fechaObj.getTime(),
-          horaApertura: retroForm.horaApertura || '08:00',
-          horaCierre: retroForm.horaCierre || '20:00',
-          ingresos: ingresosRetro,
-          gastos: [...retroGastos],
+          horaApertura: cajaAnteriorForm.horaApertura || '08:00',
+          horaCierre: cajaAnteriorForm.horaCierre || '20:00',
+          ingresos: ingresosNum,
+          gastos: [...gastosAnteriores],
           totalIngresos,
           totalGastos,
           saldoNeto: totalIngresos - totalGastos,
           estado: 'cerrada',
-          cargadoPorAdmin: `${currentUser.nombre} ${currentUser.apellido}`
+          cargaManualAdmin: true
         };
 
-        await setDoc(doc(db, "caja_registros", cajaRetroactiva.id.toString()), cajaRetroactiva);
-
-        setRetroGastos([]);
-        setRetroForm({
-          ...retroForm,
-          efectivo: 0,
-          mpQr: 0,
-          appYpf: 0,
-          posnetMp: 0
-        });
-        setCajaActiva(cajaRetroactiva);
-        setAdminSubTab('cajas');
-        alert(`Cierre del ${cajaRetroactiva.fecha} cargado para ${cajaRetroactiva.usuario}.`);
+        try {
+          await setDoc(doc(db, "caja_registros", nuevaCajaAnterior.id.toString()), nuevaCajaAnterior);
+          alert('Caja del período anterior cargada y sincronizada correctamente.');
+          setCajaAnteriorForm({
+            fecha: '',
+            horaApertura: '08:00',
+            horaCierre: '20:00',
+            responsableDni: '',
+            responsableManual: '',
+            efectivo: 0,
+            mpQr: 0,
+            appYpf: 0,
+            posnetMp: 0
+          });
+          setGastosAnteriores([]);
+          setGastoAntDesc('');
+          setGastoAntMonto('');
+          setShowCargaAnterior(false);
+        } catch (err) {
+          console.error("Error guardando caja anterior:", err);
+          alert(`No se pudo guardar en Firestore (${err.code || 'error'}).`);
+        }
       };
 
       const eliminarCaja = async (id) => {
         const confirmar = window.confirm('¿Estás seguro de que querés eliminar esta caja? Esta acción afectará a todos los dispositivos.');
         if (confirmar) {
-          await deleteDoc(doc(db, "caja_registros", id.toString()));
-          if (cajaActiva && cajaActiva.id === id) {
-            setCajaActiva(null);
+          try {
+            await deleteDoc(doc(db, "caja_registros", id.toString()));
+            if (cajaActiva && cajaActiva.id === id) {
+              setCajaActiva(null);
+            }
+          } catch (err) {
+            console.error("Error eliminando caja:", err);
+            alert(`Error al eliminar la caja (${err.code || 'error'}).`);
           }
         }
       };
 
       const parseFechaCaja = (caja) => {
         if (caja.timestamp) return new Date(caja.timestamp);
-        const partes = caja.fecha.split('/');
+        const partes = String(caja.fecha || '').split('/');
         if (partes.length === 3) {
           return new Date(partes[2], partes[1] - 1, partes[0]);
         }
@@ -406,20 +463,18 @@
         const ahora = new Date();
 
         const coincideUsuario = filtroUsuario 
-          ? (c.usuario.toLowerCase().includes(filtroUsuario.toLowerCase()) || c.dni.includes(filtroUsuario))
+          ? (String(c.usuario || '').toLowerCase().includes(filtroUsuario.toLowerCase()) || String(c.dni || '').includes(filtroUsuario))
           : true;
 
         if (!coincideUsuario) return false;
 
         if (fechaDesde) {
-          const [y, m, d] = fechaDesde.split('-').map(Number);
-          const dDesde = new Date(y, m - 1, d, 0, 0, 0, 0);
+          const dDesde = new Date(fechaDesde + 'T00:00:00');
           if (dateCaja < dDesde) return false;
         }
 
         if (fechaHasta) {
-          const [y, m, d] = fechaHasta.split('-').map(Number);
-          const dHasta = new Date(y, m - 1, d, 23, 59, 59, 999);
+          const dHasta = new Date(fechaHasta + 'T23:59:59');
           if (dateCaja > dHasta) return false;
         }
 
@@ -449,17 +504,9 @@
         return acc;
       }, { efectivo: 0, mpQr: 0, appYpf: 0, posnetMp: 0 });
 
-      const totalGeneralIngresos = cajasFiltradas.reduce((sum, c) => sum + (c.totalIngresos || 0), 0);
-      const totalGeneralGastos = cajasFiltradas.reduce((sum, c) => sum + (c.totalGastos || 0), 0);
+      const totalGeneralIngresos = cajasFiltradas.reduce((sum, c) => sum + (Number(c.totalIngresos) || 0), 0);
+      const totalGeneralGastos = cajasFiltradas.reduce((sum, c) => sum + (Number(c.totalGastos) || 0), 0);
       const balanceNetoGeneral = totalGeneralIngresos - totalGeneralGastos;
-
-      const retroTotalIngresos =
-        Number(retroForm.efectivo || 0) +
-        Number(retroForm.mpQr || 0) +
-        Number(retroForm.appYpf || 0) +
-        Number(retroForm.posnetMp || 0);
-      const retroTotalGastos = retroGastos.reduce((sum, g) => sum + Number(g.monto || 0), 0);
-      const retroSaldoNeto = retroTotalIngresos - retroTotalGastos;
 
       return (
         <div className="min-h-screen flex flex-col bg-slate-900 text-slate-100">
@@ -476,7 +523,7 @@
                 <span className="bg-slate-700/60 px-3 py-1 rounded-full border border-slate-600 text-slate-300">
                   <i className="fa-solid fa-user me-1 text-cyan-400"></i> {currentUser.nombre} <span className="text-xs uppercase font-bold text-cyan-400 ms-1">({currentUser.role})</span>
                 </span>
-                <button onClick={() => { setCurrentUser(null); setScreen('login'); setCajaActiva(null); }} className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 px-3 py-1 rounded-lg transition font-medium">
+                <button onClick={() => { setCurrentUser(null); setScreen('login'); setCajaActiva(null); setShowCargaAnterior(false); }} className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 px-3 py-1 rounded-lg transition font-medium">
                   <i className="fa-solid fa-right-from-bracket me-1"></i> Salir
                 </button>
               </div>
@@ -485,6 +532,12 @@
 
           {/* Main Content */}
           <main className="flex-grow p-4 max-w-5xl mx-auto w-full">
+            {firestoreError && (
+              <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-xl text-xs mb-4 print:hidden">
+                <i className="fa-solid fa-triangle-exclamation me-1.5"></i> {firestoreError}
+              </div>
+            )}
+
             {/* LOGIN */}
             {screen === 'login' && (
               <div className="bg-slate-800 border border-slate-700 p-8 rounded-2xl shadow-2xl max-w-md mx-auto mt-12 backdrop-blur">
@@ -623,7 +676,7 @@
             )}
 
             {/* VISTA CAJERO */}
-            {screen === 'cajero' && currentUser?.role !== 'admin' && (
+            {screen === 'cajero' && (
               <div>
                 {!cajaActiva ? (
                   <div className="bg-slate-800 border border-slate-700 p-10 rounded-2xl shadow-2xl text-center max-w-md mx-auto my-12">
@@ -653,7 +706,6 @@
                           </button>
                         </div>
 
-                        {/* Ingresos */}
                         <div className="bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl">
                           <h3 className="font-bold text-lg mb-4 text-emerald-400 border-b border-slate-700 pb-3 flex items-center gap-2">
                             <i className="fa-solid fa-money-bill-wave"></i> Cargar Ingresos
@@ -678,7 +730,6 @@
                           </div>
                         </div>
 
-                        {/* Gastos */}
                         <div className="bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl">
                           <h3 className="font-bold text-lg mb-4 text-rose-400 border-b border-slate-700 pb-3 flex items-center gap-2">
                             <i className="fa-solid fa-receipt"></i> Cargar Gastos / Egresos
@@ -713,7 +764,6 @@
                         </div>
                       </div>
                     ) : (
-                      /* PLANILLA IMPRIMIBLE */
                       <div className="bg-white text-slate-800 p-8 rounded-2xl shadow-2xl border border-slate-200 max-w-2xl mx-auto print:shadow-none print:border-none print:w-full">
                         <div className="text-center border-b pb-4 mb-4">
                           <img src="logo.png" alt="Logo" className="h-12 mx-auto mb-2 object-contain" />
@@ -772,25 +822,19 @@
             )}
 
             {/* PANEL ADMIN */}
-            {screen === 'admin' && currentUser?.role === 'admin' && (
+            {screen === 'admin' && (
               <div className="space-y-6">
                 <div className="flex flex-wrap justify-between items-center gap-3 border-b border-slate-800 pb-4 print:hidden">
                   <h2 className="text-2xl font-bold text-slate-100 flex items-center gap-2">
                     <i className="fa-solid fa-user-shield text-cyan-400"></i> Panel Administrador
                   </h2>
                   
-                  <div className="flex bg-slate-800 p-1 rounded-xl text-sm font-semibold border border-slate-700 flex-wrap gap-1">
+                  <div className="flex bg-slate-800 p-1 rounded-xl text-sm font-semibold border border-slate-700">
                     <button 
                       onClick={() => setAdminSubTab('cajas')} 
                       className={`px-4 py-2 rounded-lg transition ${adminSubTab === 'cajas' ? 'bg-cyan-500 text-slate-900 font-bold shadow' : 'text-slate-400 hover:text-white'}`}
                     >
                       <i className="fa-solid fa-cash-register me-1.5"></i> Cajas
-                    </button>
-                    <button 
-                      onClick={() => setAdminSubTab('cierre_anterior')} 
-                      className={`px-4 py-2 rounded-lg transition ${adminSubTab === 'cierre_anterior' ? 'bg-amber-400 text-slate-900 font-bold shadow' : 'text-slate-400 hover:text-white'}`}
-                    >
-                      <i className="fa-solid fa-calendar-plus me-1.5"></i> Cierre Día Anterior
                     </button>
                     <button 
                       onClick={() => setAdminSubTab('usuarios')} 
@@ -801,208 +845,192 @@
                   </div>
                 </div>
 
-                {/* SUB-TAB: CIERRE DE DÍAS ANTERIORES (EXCLUSIVO ADMIN) */}
-                {adminSubTab === 'cierre_anterior' && (
-                  <form onSubmit={handleGuardarCierreAnterior} className="space-y-6">
-                    <div className="bg-slate-800 border border-amber-500/30 p-6 rounded-2xl shadow-xl">
-                      <div className="border-b border-slate-700 pb-3 mb-5">
-                        <h3 className="font-bold text-lg text-amber-400 flex items-center gap-2">
-                          <i className="fa-solid fa-calendar-day"></i> Cargar Cierre de Día Anterior
-                        </h3>
-                        <p className="text-xs text-slate-400 mt-1">
-                          Función exclusiva de Administración: registrá un cierre retroactivo asignando el responsable correspondiente.
-                        </p>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                        <div className="lg:col-span-2">
-                          <label className="block text-xs font-semibold text-slate-300 mb-1">Responsable de la Caja:</label>
-                          <select
-                            required
-                            value={retroForm.responsableDni}
-                            onChange={e => setRetroForm({ ...retroForm, responsableDni: e.target.value })}
-                            className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl text-sm outline-none focus:border-amber-400 text-slate-100"
-                          >
-                            {users.map(u => (
-                              <option key={u.dni} value={u.dni}>
-                                {u.nombre} {u.apellido} — DNI {u.dni} ({u.role === 'admin' ? 'Admin' : 'Cajero'})
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-300 mb-1">Fecha del Cierre:</label>
-                          <input
-                            type="date"
-                            required
-                            max={getAyerISO()}
-                            value={retroForm.fechaISO}
-                            onChange={e => setRetroForm({ ...retroForm, fechaISO: e.target.value })}
-                            className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl text-sm outline-none focus:border-amber-400 text-slate-100"
-                          />
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1">Apertura:</label>
-                            <input
-                              type="time"
-                              required
-                              value={retroForm.horaApertura}
-                              onChange={e => setRetroForm({ ...retroForm, horaApertura: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl text-xs font-mono outline-none focus:border-amber-400 text-slate-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1">Cierre:</label>
-                            <input
-                              type="time"
-                              required
-                              value={retroForm.horaCierre}
-                              onChange={e => setRetroForm({ ...retroForm, horaCierre: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl text-xs font-mono outline-none focus:border-amber-400 text-slate-100"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Ingresos Retroactivos */}
-                    <div className="bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl">
-                      <h3 className="font-bold text-lg mb-4 text-emerald-400 border-b border-slate-700 pb-3 flex items-center gap-2">
-                        <i className="fa-solid fa-money-bill-wave"></i> Ingresos del Día Anterior
-                      </h3>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-300 mb-1">Efectivo ($):</label>
-                          <input type="number" min="0" step="any" value={retroForm.efectivo} onChange={e => setRetroForm({ ...retroForm, efectivo: e.target.value })} className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl focus:border-emerald-500 outline-none text-emerald-400 font-mono font-bold" />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-300 mb-1">Mercado Pago QR ($):</label>
-                          <input type="number" min="0" step="any" value={retroForm.mpQr} onChange={e => setRetroForm({ ...retroForm, mpQr: e.target.value })} className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl focus:border-emerald-500 outline-none text-emerald-400 font-mono font-bold" />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-300 mb-1">Aplicación YPF ($):</label>
-                          <input type="number" min="0" step="any" value={retroForm.appYpf} onChange={e => setRetroForm({ ...retroForm, appYpf: e.target.value })} className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl focus:border-emerald-500 outline-none text-emerald-400 font-mono font-bold" />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-300 mb-1">Posnet Mercado Pago ($):</label>
-                          <input type="number" min="0" step="any" value={retroForm.posnetMp} onChange={e => setRetroForm({ ...retroForm, posnetMp: e.target.value })} className="w-full bg-slate-900 border border-slate-700 p-3 rounded-xl focus:border-emerald-500 outline-none text-emerald-400 font-mono font-bold" />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Gastos Retroactivos */}
-                    <div className="bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl">
-                      <h3 className="font-bold text-lg mb-4 text-rose-400 border-b border-slate-700 pb-3 flex items-center gap-2">
-                        <i className="fa-solid fa-receipt"></i> Gastos / Egresos del Día Anterior
-                      </h3>
-                      <div className="flex flex-wrap gap-2 mb-4">
-                        <input
-                          type="text"
-                          placeholder="Concepto (ej: Insumos, Proveedor)"
-                          value={retroGastoDesc}
-                          onChange={e => setRetroGastoDesc(e.target.value)}
-                          className="flex-grow bg-slate-900 border border-slate-700 p-3 rounded-xl text-sm outline-none focus:border-rose-500"
-                        />
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          placeholder="Monto ($)"
-                          value={retroGastoMonto}
-                          onChange={e => setRetroGastoMonto(e.target.value)}
-                          className="w-36 bg-slate-900 border border-slate-700 p-3 rounded-xl text-sm outline-none focus:border-rose-500 font-mono"
-                        />
-                        <button type="button" onClick={agregarRetroGasto} className="bg-rose-600 hover:bg-rose-500 text-white px-5 py-3 rounded-xl text-sm font-bold transition">
-                          + Agregar
-                        </button>
-                      </div>
-
-                      {retroGastos.length > 0 && (
-                        <table className="w-full text-sm border-t border-slate-700">
-                          <thead>
-                            <tr className="text-left text-slate-400 border-b border-slate-700">
-                              <th className="py-2.5">Concepto</th>
-                              <th className="py-2.5 text-right">Monto</th>
-                              <th className="py-2.5 text-center">Acción</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-700/60">
-                            {retroGastos.map(g => (
-                              <tr key={g.id}>
-                                <td className="py-2.5 text-slate-300">{g.concepto}</td>
-                                <td className="py-2.5 text-right text-rose-400 font-mono font-bold">-${Number(g.monto).toLocaleString()}</td>
-                                <td className="py-2.5 text-center">
-                                  <button type="button" onClick={() => eliminarRetroGasto(g.id)} className="text-rose-400 hover:text-rose-300 p-1">
-                                    <i className="fa-solid fa-trash"></i>
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      )}
-                    </div>
-
-                    {/* Resumen y Confirmación */}
-                    <div className="bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl flex flex-col md:flex-row justify-between items-center gap-4">
-                      <div className="grid grid-cols-3 gap-4 text-center md:text-left w-full md:w-auto">
-                        <div>
-                          <span className="text-[11px] uppercase text-slate-400 block">Total Ingresos</span>
-                          <span className="font-mono font-bold text-lg text-emerald-400">${retroTotalIngresos.toLocaleString()}</span>
-                        </div>
-                        <div>
-                          <span className="text-[11px] uppercase text-slate-400 block">Total Gastos</span>
-                          <span className="font-mono font-bold text-lg text-rose-400">-${retroTotalGastos.toLocaleString()}</span>
-                        </div>
-                        <div>
-                          <span className="text-[11px] uppercase text-slate-400 block">Saldo Neto</span>
-                          <span className="font-mono font-extrabold text-lg text-cyan-400">${retroSaldoNeto.toLocaleString()}</span>
-                        </div>
-                      </div>
-
-                      <button type="submit" className="w-full md:w-auto bg-gradient-to-r from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 text-slate-950 font-extrabold px-6 py-3.5 rounded-xl shadow-lg transition">
-                        <i className="fa-solid fa-check-double me-2"></i> Guardar Cierre Anterior
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                {/* SUB-TAB: CAJAS */}
                 {adminSubTab === 'cajas' && (
                   <div className="space-y-6">
+                    {/* Botón para abrir/cerrar carga de día anterior (Solo Admin) */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+                      <p className="text-xs text-slate-400">Gestioná los cierres sincronizados o cargá manualmente cierres de días anteriores.</p>
+                      <button
+                        onClick={() => setShowCargaAnterior(!showCargaAnterior)}
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-lg shadow-emerald-600/20 transition flex items-center gap-2"
+                      >
+                        <i className={`fa-solid ${showCargaAnterior ? 'fa-xmark' : 'fa-calendar-plus'}`}></i>
+                        {showCargaAnterior ? 'Cancelar Carga' : 'Cargar Caja de Día Anterior'}
+                      </button>
+                    </div>
+
+                    {/* FORMULARIO DE CARGA DE DÍA ANTERIOR (EXCLUSIVO ADMIN) */}
+                    {showCargaAnterior && (
+                      <form onSubmit={handleGuardarCajaAnterior} className="bg-slate-800 border border-emerald-500/40 p-6 rounded-2xl shadow-2xl space-y-5 print:hidden">
+                        <div className="flex justify-between items-center border-b border-slate-700 pb-3">
+                          <h3 className="font-bold text-lg text-emerald-400 flex items-center gap-2">
+                            <i className="fa-solid fa-clock-rotate-left"></i> Cargar Cierre de Período / Día Anterior
+                          </h3>
+                          <span className="text-[11px] bg-purple-500/20 text-purple-300 border border-purple-500/30 px-2.5 py-0.5 rounded-full font-bold uppercase">Solo Admin</span>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-300 mb-1">Fecha del Cierre *:</label>
+                            <input
+                              type="date"
+                              required
+                              max={hoyISO}
+                              value={cajaAnteriorForm.fecha}
+                              onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, fecha: e.target.value})}
+                              className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-emerald-500 text-slate-200"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-300 mb-1">Hora Apertura:</label>
+                            <input
+                              type="time"
+                              required
+                              value={cajaAnteriorForm.horaApertura}
+                              onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, horaApertura: e.target.value})}
+                              className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-emerald-500 text-slate-200"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-300 mb-1">Hora Cierre:</label>
+                            <input
+                              type="time"
+                              required
+                              value={cajaAnteriorForm.horaCierre}
+                              onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, horaCierre: e.target.value})}
+                              className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-emerald-500 text-slate-200"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-300 mb-1">Responsable Asignado *:</label>
+                            <select
+                              required
+                              value={cajaAnteriorForm.responsableDni}
+                              onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, responsableDni: e.target.value})}
+                              className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-emerald-500 text-slate-200"
+                            >
+                              <option value="">Seleccionar cajero...</option>
+                              {users.map(u => (
+                                <option key={u.dni} value={u.dni}>
+                                  {u.nombre} {u.apellido} ({u.role === 'admin' ? 'Admin' : `DNI: ${u.dni}`})
+                                </option>
+                              ))}
+                              <option value="__manual__">Otro (escribir nombre manualmente)</option>
+                            </select>
+                          </div>
+
+                          {cajaAnteriorForm.responsableDni === '__manual__' && (
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-300 mb-1">Nombre del Responsable *:</label>
+                              <input
+                                type="text"
+                                required
+                                placeholder="Ej: Juan Pérez"
+                                value={cajaAnteriorForm.responsableManual}
+                                onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, responsableManual: e.target.value})}
+                                className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-emerald-500 text-slate-200"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div>
+                          <p className="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-2">Ingresos del Turno</p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
+                            <div>
+                              <label className="block text-xs text-slate-400 mb-1">Efectivo ($):</label>
+                              <input type="number" min="0" value={cajaAnteriorForm.efectivo} onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, efectivo: e.target.value})} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm font-mono font-bold text-emerald-400 outline-none focus:border-emerald-500" />
+                            </div>
+                            <div>
+                              <label className="block text-xs text-slate-400 mb-1">Mercado Pago QR ($):</label>
+                              <input type="number" min="0" value={cajaAnteriorForm.mpQr} onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, mpQr: e.target.value})} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm font-mono font-bold text-cyan-400 outline-none focus:border-cyan-500" />
+                            </div>
+                            <div>
+                              <label className="block text-xs text-slate-400 mb-1">App YPF ($):</label>
+                              <input type="number" min="0" value={cajaAnteriorForm.appYpf} onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, appYpf: e.target.value})} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm font-mono font-bold text-amber-400 outline-none focus:border-amber-500" />
+                            </div>
+                            <div>
+                              <label className="block text-xs text-slate-400 mb-1">Posnet MP ($):</label>
+                              <input type="number" min="0" value={cajaAnteriorForm.posnetMp} onChange={e => setCajaAnteriorForm({...cajaAnteriorForm, posnetMp: e.target.value})} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm font-mono font-bold text-indigo-400 outline-none focus:border-indigo-500" />
+                            </div>
+                          </div>
+                        </div>
+
+                        <div>
+                          <p className="text-xs font-bold text-rose-400 uppercase tracking-wider mb-2">Gastos / Egresos (Opcional)</p>
+                          <div className="flex flex-wrap gap-2 mb-3">
+                            <input
+                              type="text"
+                              placeholder="Concepto (ej: Hielo, Proveedor)"
+                              value={gastoAntDesc}
+                              onChange={e => setGastoAntDesc(e.target.value)}
+                              className="flex-grow min-w-[180px] bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-rose-500"
+                            />
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="Monto ($)"
+                              value={gastoAntMonto}
+                              onChange={e => setGastoAntMonto(e.target.value)}
+                              className="w-32 bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm font-mono outline-none focus:border-rose-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={agregarGastoAnterior}
+                              className="bg-rose-600 hover:bg-rose-500 text-white px-4 py-2.5 rounded-xl text-xs font-bold transition"
+                            >
+                              + Agregar Gasto
+                            </button>
+                          </div>
+
+                          {gastosAnteriores.length > 0 && (
+                            <ul className="divide-y divide-slate-700/60 border-t border-slate-700 text-sm">
+                              {gastosAnteriores.map(g => (
+                                <li key={g.id} className="py-2 flex justify-between items-center">
+                                  <span className="text-slate-300">{g.concepto}</span>
+                                  <div className="flex items-center gap-3">
+                                    <span className="font-mono font-bold text-rose-400">-${g.monto.toLocaleString()}</span>
+                                    <button type="button" onClick={() => eliminarGastoAnterior(g.id)} className="text-rose-400 hover:text-rose-300">
+                                      <i className="fa-solid fa-trash"></i>
+                                    </button>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+
+                        <div className="flex justify-end gap-3 pt-2 border-t border-slate-700">
+                          <button
+                            type="button"
+                            onClick={() => setShowCargaAnterior(false)}
+                            className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-5 py-2.5 rounded-xl text-sm font-semibold transition"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="submit"
+                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-2.5 rounded-xl text-sm font-bold shadow-lg shadow-emerald-600/20 transition"
+                          >
+                            <i className="fa-solid fa-floppy-disk me-1.5"></i> Guardar Caja Anterior
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
                     <div className="bg-slate-800 p-4 rounded-2xl border border-slate-700 flex flex-wrap items-center justify-between gap-4 print:hidden">
                       <div className="flex items-center gap-2">
                         <i className="fa-solid fa-calendar-days text-cyan-400"></i>
                         <span className="text-xs font-bold text-slate-300 uppercase tracking-wider">Período de Análisis:</span>
                       </div>
                       <div className="flex bg-slate-900 p-1 rounded-xl text-xs font-semibold border border-slate-700 gap-1 flex-wrap">
-                        <button 
-                          onClick={() => { setPeriodoAcceso('todos'); setFechaDesde(''); setFechaHasta(''); }} 
-                          className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'todos' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}
-                        >
-                          Histórico Total
-                        </button>
-                        <button 
-                          onClick={() => { setPeriodoAcceso('semana'); setFechaDesde(''); setFechaHasta(''); }} 
-                          className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'semana' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}
-                        >
-                          Esta Semana
-                        </button>
-                        <button 
-                          onClick={() => { setPeriodoAcceso('mes'); setFechaDesde(''); setFechaHasta(''); }} 
-                          className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'mes' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}
-                        >
-                          Este Mes
-                        </button>
-                        <button 
-                          onClick={() => { setPeriodoAcceso('anio'); setFechaDesde(''); setFechaHasta(''); }} 
-                          className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'anio' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}
-                        >
-                          Este Año
-                        </button>
+                        <button onClick={() => { setPeriodoAcceso('todos'); setFechaDesde(''); setFechaHasta(''); }} className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'todos' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}>Histórico Total</button>
+                        <button onClick={() => { setPeriodoAcceso('semana'); setFechaDesde(''); setFechaHasta(''); }} className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'semana' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}>Esta Semana</button>
+                        <button onClick={() => { setPeriodoAcceso('mes'); setFechaDesde(''); setFechaHasta(''); }} className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'mes' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}>Este Mes</button>
+                        <button onClick={() => { setPeriodoAcceso('anio'); setFechaDesde(''); setFechaHasta(''); }} className={`px-3 py-1.5 rounded-lg transition ${periodoAcceso === 'anio' && !fechaDesde && !fechaHasta ? 'bg-cyan-500 text-slate-900 font-bold' : 'text-slate-400 hover:text-white'}`}>Este Año</button>
                       </div>
                     </div>
 
@@ -1014,9 +1042,7 @@
                         </div>
                         <div className="mt-4 pt-3 border-t border-slate-700/60 flex justify-between items-center text-xs text-slate-400">
                           <span>Balance Neto Acumulado:</span>
-                          <span className={`font-mono font-bold text-sm ${balanceNetoGeneral >= 0 ? 'text-cyan-400' : 'text-rose-500'}`}>
-                            ${balanceNetoGeneral.toLocaleString()}
-                          </span>
+                          <span className={`font-mono font-bold text-sm ${balanceNetoGeneral >= 0 ? 'text-cyan-400' : 'text-rose-500'}`}>${balanceNetoGeneral.toLocaleString()}</span>
                         </div>
                       </div>
 
@@ -1059,38 +1085,19 @@
                     <div className="bg-slate-800 p-4 rounded-2xl border border-slate-700 grid grid-cols-1 md:grid-cols-4 gap-4 items-center print:hidden">
                       <div>
                         <label className="block text-xs font-semibold text-slate-400 mb-1">Desde Fecha:</label>
-                        <input 
-                          type="date" 
-                          value={fechaDesde} 
-                          onChange={e => setFechaDesde(e.target.value)} 
-                          className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-xs outline-none focus:border-cyan-500 text-slate-200" 
-                        />
+                        <input type="date" value={fechaDesde} onChange={e => setFechaDesde(e.target.value)} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-xs outline-none focus:border-cyan-500 text-slate-200" />
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-400 mb-1">Hasta Fecha:</label>
-                        <input 
-                          type="date" 
-                          value={fechaHasta} 
-                          onChange={e => setFechaHasta(e.target.value)} 
-                          className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-xs outline-none focus:border-cyan-500 text-slate-200" 
-                        />
+                        <input type="date" value={fechaHasta} onChange={e => setFechaHasta(e.target.value)} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-xs outline-none focus:border-cyan-500 text-slate-200" />
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-400 mb-1">Buscar Cajero / DNI:</label>
-                        <input 
-                          type="text" 
-                          placeholder="Nombre o DNI..." 
-                          value={filtroUsuario} 
-                          onChange={e => setFiltroUsuario(e.target.value)} 
-                          className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-xs outline-none focus:border-cyan-500 text-slate-200" 
-                        />
+                        <input type="text" placeholder="Nombre o DNI..." value={filtroUsuario} onChange={e => setFiltroUsuario(e.target.value)} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-xs outline-none focus:border-cyan-500 text-slate-200" />
                       </div>
                       <div className="flex items-end h-full">
                         {(fechaDesde || fechaHasta || filtroUsuario || periodoAcceso !== 'todos') && (
-                          <button 
-                            onClick={() => { setFechaDesde(''); setFechaHasta(''); setFiltroUsuario(''); setPeriodoAcceso('todos'); }} 
-                            className="w-full bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 py-2.5 rounded-xl text-xs font-semibold transition"
-                          >
+                          <button onClick={() => { setFechaDesde(''); setFechaHasta(''); setFiltroUsuario(''); setPeriodoAcceso('todos'); }} className="w-full bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 py-2.5 rounded-xl text-xs font-semibold transition">
                             <i className="fa-solid fa-rotate-left me-1"></i> Limpiar Filtros
                           </button>
                         )}
@@ -1107,13 +1114,11 @@
                         <div className="bg-white text-slate-800 p-6 rounded-xl border border-slate-200">
                           <div className="text-center border-b pb-3 mb-4">
                             <h2 className="text-xl font-bold uppercase">Planilla de Cierre de Caja</h2>
-                            <p className="text-xs text-slate-500">
-                              {cajaActiva.cargadoPorAdmin ? `Registro retroactivo cargado por ${cajaActiva.cargadoPorAdmin}` : 'Registro histórico'}
-                            </p>
+                            <p className="text-xs text-slate-500">{cajaActiva.cargaManualAdmin ? 'Carga histórica realizada por Administración' : 'Registro histórico'}</p>
                           </div>
 
                           <div className="grid grid-cols-2 text-sm mb-4 gap-2 bg-slate-50 p-3 rounded-lg border border-slate-200">
-                            <div><strong>Responsable:</strong> {cajaActiva.usuario}</div>
+                            <div><strong>Cajero / Resp.:</strong> {cajaActiva.usuario}</div>
                             <div><strong>DNI:</strong> {cajaActiva.dni}</div>
                             <div><strong>Fecha:</strong> {cajaActiva.fecha}</div>
                             <div><strong>Horario:</strong> {cajaActiva.horaApertura} hs a {cajaActiva.horaCierre} hs</div>
@@ -1127,18 +1132,18 @@
                                 <li className="flex justify-between"><span>Mercado Pago QR:</span> <span>${Number(cajaActiva.ingresos.mpQr).toLocaleString()}</span></li>
                                 <li className="flex justify-between"><span>App YPF:</span> <span>${Number(cajaActiva.ingresos.appYpf).toLocaleString()}</span></li>
                                 <li className="flex justify-between"><span>Posnet Mercado Pago:</span> <span>${Number(cajaActiva.ingresos.posnetMp).toLocaleString()}</span></li>
-                                <li className="flex justify-between font-bold border-t pt-1 text-emerald-700"><span>TOTAL INGRESOS:</span> <span>${cajaActiva.totalIngresos.toLocaleString()}</span></li>
+                                <li className="flex justify-between font-bold border-t pt-1 text-emerald-700"><span>TOTAL INGRESOS:</span> <span>${Number(cajaActiva.totalIngresos || 0).toLocaleString()}</span></li>
                               </ul>
                             </div>
 
                             <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                               <h4 className="font-bold border-b pb-1 mb-2 text-xs text-slate-700 uppercase">Gastos</h4>
-                              {cajaActiva.gastos.length === 0 ? <p className="text-sm text-slate-400 italic">Sin gastos registrados.</p> : (
+                              {(!cajaActiva.gastos || cajaActiva.gastos.length === 0) ? <p className="text-sm text-slate-400 italic">Sin gastos registrados.</p> : (
                                 <ul className="text-sm space-y-1 font-mono">
                                   {cajaActiva.gastos.map(g => (
-                                    <li key={g.id} className="flex justify-between"><span>{g.concepto}:</span> <span className="text-rose-600">-${g.monto.toLocaleString()}</span></li>
+                                    <li key={g.id} className="flex justify-between"><span>{g.concepto}:</span> <span className="text-rose-600">-${Number(g.monto).toLocaleString()}</span></li>
                                   ))}
-                                  <li className="flex justify-between font-bold border-t pt-1 text-rose-700"><span>TOTAL GASTOS:</span> <span>-${cajaActiva.totalGastos.toLocaleString()}</span></li>
+                                  <li className="flex justify-between font-bold border-t pt-1 text-rose-700"><span>TOTAL GASTOS:</span> <span>-${Number(cajaActiva.totalGastos || 0).toLocaleString()}</span></li>
                                 </ul>
                               )}
                             </div>
@@ -1146,7 +1151,7 @@
 
                           <div className="bg-slate-900 text-white p-3 rounded-lg flex justify-between items-center">
                             <span className="font-bold text-xs uppercase text-slate-300">SALDO NETO:</span>
-                            <span className="text-xl font-bold font-mono text-cyan-400">${cajaActiva.saldoNeto.toLocaleString()}</span>
+                            <span className="text-xl font-bold font-mono text-cyan-400">${Number(cajaActiva.saldoNeto || 0).toLocaleString()}</span>
                           </div>
                         </div>
 
@@ -1163,7 +1168,7 @@
                         <thead className="bg-slate-900/60 border-b border-slate-700 text-slate-400 uppercase text-xs">
                           <tr>
                             <th className="p-3.5"># ID</th>
-                            <th className="p-3.5">Responsable</th>
+                            <th className="p-3.5">Cajero</th>
                             <th className="p-3.5">Fecha</th>
                             <th className="p-3.5">Horario</th>
                             <th className="p-3.5">Ingresos</th>
@@ -1178,31 +1183,24 @@
                           ) : (
                             cajasFiltradas.map(c => (
                               <tr key={c.id} className="hover:bg-slate-700/40 transition">
-                                <td className="p-3.5 font-mono text-xs text-slate-500">#{c.id.toString().slice(-4)}</td>
-                                <td className="p-3.5 font-semibold text-slate-200">
-                                  {c.usuario}
-                                  <span className="text-xs text-slate-500 font-mono block">DNI: {c.dni}</span>
-                                  {c.cargadoPorAdmin && (
-                                    <span className="text-[10px] text-amber-400 font-semibold block">Día anterior (Admin)</span>
+                                <td className="p-3.5 font-mono text-xs text-slate-500">
+                                  #{String(c.id).slice(-4)}
+                                  {c.cargaManualAdmin && (
+                                    <span className="block text-[9px] text-amber-400 uppercase font-sans font-bold mt-0.5">Manual</span>
                                   )}
                                 </td>
+                                <td className="p-3.5 font-semibold text-slate-200">{c.usuario} <span className="text-xs text-slate-500 font-mono block">DNI: {c.dni}</span></td>
                                 <td className="p-3.5 text-slate-300">{c.fecha}</td>
                                 <td className="p-3.5 text-xs text-slate-400 font-mono">{c.horaApertura} - {c.horaCierre}</td>
-                                <td className="p-3.5 text-emerald-400 font-mono font-bold">${c.totalIngresos.toLocaleString()}</td>
-                                <td className="p-3.5 text-rose-400 font-mono font-bold">-${c.totalGastos.toLocaleString()}</td>
-                                <td className="p-3.5 font-bold font-mono text-cyan-400">${c.saldoNeto.toLocaleString()}</td>
+                                <td className="p-3.5 text-emerald-400 font-mono font-bold">${Number(c.totalIngresos || 0).toLocaleString()}</td>
+                                <td className="p-3.5 text-rose-400 font-mono font-bold">-${Number(c.totalGastos || 0).toLocaleString()}</td>
+                                <td className="p-3.5 font-bold font-mono text-cyan-400">${Number(c.saldoNeto || 0).toLocaleString()}</td>
                                 <td className="p-3.5 text-center">
                                   <div className="flex justify-center gap-2">
-                                    <button 
-                                      onClick={() => setCajaActiva(c)} 
-                                      className="bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition"
-                                    >
+                                    <button onClick={() => setCajaActiva(c)} className="bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
                                       <i className="fa-solid fa-eye me-1"></i> Detalle
                                     </button>
-                                    <button 
-                                      onClick={() => eliminarCaja(c.id)} 
-                                      className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition"
-                                    >
+                                    <button onClick={() => eliminarCaja(c.id)} className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
                                       <i className="fa-solid fa-trash me-1"></i> Eliminar
                                     </button>
                                   </div>
@@ -1216,7 +1214,6 @@
                   </div>
                 )}
 
-                {/* SUB-TAB: CAJEROS */}
                 {adminSubTab === 'usuarios' && (
                   <div className="space-y-6">
                     {editingUser && (
@@ -1289,16 +1286,10 @@
                               <td className="p-3.5 text-center">
                                 {u.role !== 'admin' ? (
                                   <div className="flex justify-center gap-2">
-                                    <button 
-                                      onClick={() => setEditingUser({ ...u, originalDni: u.dni })} 
-                                      className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition"
-                                    >
+                                    <button onClick={() => setEditingUser({ ...u, originalDni: u.dni })} className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
                                       <i className="fa-solid fa-pen me-1"></i> Editar
                                     </button>
-                                    <button 
-                                      onClick={() => eliminarUsuario(u.dni)} 
-                                      className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition"
-                                    >
+                                    <button onClick={() => eliminarUsuario(u.dni)} className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
                                       <i className="fa-solid fa-user-minus me-1"></i> Eliminar
                                     </button>
                                   </div>
