@@ -24,21 +24,16 @@
 
   <script type="text/babel" data-type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import { getAnalytics } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-analytics.js";
-    import { 
-      getAuth, 
-      onAuthStateChanged, 
-      signInAnonymously 
+    import {
+      getAuth, setPersistence, inMemoryPersistence,
+      signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut
     } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
     import { 
-      initializeFirestore,
       getFirestore, 
-      persistentLocalCache,
-      persistentMultipleTabManager,
       collection, 
       onSnapshot, 
       doc, 
-      setDoc, 
+      setDoc, getDocFromServer, updateDoc, runTransaction,
       deleteDoc 
     } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
@@ -52,60 +47,54 @@
       measurementId: "G-R5Z6HSXQH6"
     };
 
-    const ADMIN_USER = {
-      dni: '31093372',
-      nombre: 'Ernesto',
-      apellido: 'Luna',
-      email: 'admin@local.com',
-      celular: '3878625223',
-      role: 'admin',
-      password: 'luna2026'
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const { useState, useEffect, useRef } = React;
+    const ADMIN_DNI = '31093372';
+    const dniValido = dni => /^[0-9]{7,8}$/.test(dni);
+    const authEmail = dni => `${dni}@controlcaja.invalid`;
+    const storageKey = uid => `controlcaja:fullcontroloran:pending:v2:${uid}`;
+    function readPending(uid) {
+      const raw = localStorage.getItem(storageKey(uid));
+      if (!raw) return [];
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list) || list.some(c => !c || !c.id)) throw new Error('Cola local inválida. No se sobrescribió.');
+      return list;
+    }
+    function canonical(value) {
+      if (Array.isArray(value)) return value.map(canonical);
+      if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
+      return value;
+    }
+    const equalData = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+    const safeProfile = (data, dni) => {
+      const { password, ...rest } = data;
+      return { ...rest, dni: String(dni) };
+    };
+    const errorText = err => {
+      const code = err?.code || 'error';
+      if (code === 'permission-denied') return 'Firestore: permisos insuficientes. Verificá las reglas y que la cuenta esté habilitada.';
+      if (code === 'unavailable' || !navigator.onLine) return 'Sin conexión con Firestore. Los cierres guardados localmente siguen pendientes.';
+      if (code === 'auth/operation-not-allowed') return 'Activá Correo electrónico/contraseña en Firebase Authentication.';
+      if (code === 'auth/unauthorized-domain') return 'Autorizá el dominio web en Firebase Authentication.';
+      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') return 'DNI o contraseña incorrectos, o cuenta aún no migrada a Firebase Authentication.';
+      if (code === 'auth/weak-password') return 'Elegí una contraseña de al menos 6 caracteres.';
+      return `Error (${code}): ${err?.message || 'No se pudo completar la operación.'}`;
     };
 
-    const PENDING_OPS_KEY = 'caja_pending_ops_v1';
-
-    const app = initializeApp(firebaseConfig);
-    try { getAnalytics(app); } catch (_) {}
-
-    const auth = getAuth(app);
-
-    let db;
-    try {
-      db = initializeFirestore(app, {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager()
-        })
-      });
-    } catch (_) {
-      db = getFirestore(app);
-    }
-
-    function loadPendingOps() {
-      try {
-        const raw = localStorage.getItem(PENDING_OPS_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
-      } catch (_) {
-        return [];
-      }
-    }
-
-    function savePendingOps(ops) {
-      try {
-        localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(ops));
-      } catch (_) {}
-    }
-
-    const { useState, useEffect, useCallback } = React;
-
     function App() {
-      const [users, setUsers] = useState([ADMIN_USER]);
+      const [users, setUsers] = useState([]);
       const [cajas, setCajas] = useState([]);
-      const [firestoreError, setFirestoreError] = useState(null);
-      const [authReady, setAuthReady] = useState(false);
-      const [authUser, setAuthUser] = useState(null);
-      const [pendingOps, setPendingOps] = useState(() => loadPendingOps());
-      const [syncTick, setSyncTick] = useState(0);
+      const [readError, setReadError] = useState(null);
+      const [syncError, setSyncError] = useState(null);
+      const [pendingCount, setPendingCount] = useState(0);
+      const [syncing, setSyncing] = useState(false);
+      const [retryVersion, setRetryVersion] = useState(0);
+      const [authBusy, setAuthBusy] = useState(false);
+      const sessionRef = useRef(null);
+      const syncRef = useRef(false);
+      const saveLock = useRef(false);
 
       const [currentUser, setCurrentUser] = useState(null);
       const [screen, setScreen] = useState('login'); 
@@ -158,273 +147,211 @@
 
       const hoyISO = new Date().toISOString().split('T')[0];
 
-      const enqueuePendingOp = useCallback((op) => {
-        setPendingOps((prev) => {
-          const filtered = prev.filter((item) => !(item.col === op.col && item.docId === op.docId));
-          const next = [...filtered, { ...op, queuedAt: Date.now() }];
-          savePendingOps(next);
-          return next;
-        });
-      }, []);
+      // Authentication is authoritative; Firestore is never queried before sign-in.
+      const refreshPending = uid => {
+        const list = readPending(uid);
+        if (sessionRef.current?.uid === uid) setPendingCount(list.length);
+        return list;
+      };
 
-      const ensureFirebaseAuth = useCallback(async () => {
-        if (auth.currentUser) return auth.currentUser;
+      const flushPending = async (user = sessionRef.current) => {
+        if (!user || syncRef.current || auth.currentUser?.uid !== user.uid) return;
+        syncRef.current = true;
+        setSyncing(true);
+        setSyncError(null);
         try {
-          const cred = await signInAnonymously(auth);
-          return cred.user;
-        } catch (err) {
-          console.warn("Auth anónimo no disponible o bloqueado:", err?.code || err);
-          return null;
-        }
-      }, []);
-
-      const flushPendingOps = useCallback(async () => {
-        const currentOps = loadPendingOps();
-        if (currentOps.length === 0) return;
-
-        await ensureFirebaseAuth();
-        const remaining = [];
-
-        for (const op of currentOps) {
-          try {
-            const ref = doc(db, op.col, op.docId);
-            if (op.type === 'set') {
-              await setDoc(ref, op.data);
-            } else if (op.type === 'delete') {
-              await deleteDoc(ref);
-            }
-          } catch (err) {
-            remaining.push(op);
-          }
-        }
-
-        savePendingOps(remaining);
-        setPendingOps(remaining);
-        if (remaining.length === 0) {
-          setFirestoreError(null);
-        }
-      }, [ensureFirebaseAuth]);
-
-      // 0. Sesión Firebase Auth (puente para reglas que exigen request.auth != null)
-      useEffect(() => {
-        let active = true;
-        const unsubAuth = onAuthStateChanged(auth, async (user) => {
-          if (!active) return;
-          setAuthUser(user || null);
-          if (!user) {
-            await ensureFirebaseAuth();
-          }
-          setAuthReady(true);
-        });
-
-        return () => {
-          active = false;
-          unsubAuth();
-        };
-      }, [ensureFirebaseAuth]);
-
-      const persistDocWithFallback = useCallback(async (col, docId, type, data = null) => {
-        await ensureFirebaseAuth();
-        const ref = doc(db, col, docId);
-        try {
-          if (type === 'set') {
-            await setDoc(ref, data);
-          } else {
-            await deleteDoc(ref);
-          }
-          setFirestoreError(null);
-          return { synced: true, permissionDenied: false };
-        } catch (err) {
-          const isPermDenied = err?.code === 'permission-denied';
-          if (isPermDenied) {
-            enqueuePendingOp({ col, docId, type, data });
-            setFirestoreError("Firestore (permission-denied): modo sin conexión/permisos; acceso local activo (cambios en cola).");
-            return { synced: false, permissionDenied: true, code: err.code };
-          }
-          throw err;
-        }
-      }, [enqueuePendingOp, ensureFirebaseAuth]);
-
-      // 1. ESCUCHA EN TIEMPO REAL DE USUARIOS DESDE FIRESTORE
-      useEffect(() => {
-        if (!authReady) return;
-
-        const unsubUsers = onSnapshot(
-          collection(db, "caja_users"),
-          (snapshot) => {
-            if (loadPendingOps().length === 0) {
-              setFirestoreError(null);
-            }
-            const byDni = new Map();
-
-            snapshot.docs.forEach((d) => {
-              const u = d.data();
-              const dniClean = String(u?.dni || d.id || '').trim();
-              if (dniClean) {
-                byDni.set(dniClean, {
-                  ...u,
-                  dni: dniClean,
-                  password: String(u?.password || '').trim()
-                });
+          while (auth.currentUser?.uid === user.uid && sessionRef.current?.uid === user.uid) {
+            const [caja] = refreshPending(user.uid);
+            if (!caja) break;
+            // A transaction avoids overwriting a different record with the same ID.
+            // If the server already has this exact record, it is safe to acknowledge.
+            await runTransaction(db, async tx => {
+              const ref = doc(db, 'caja_registros', String(caja.id));
+              const existing = await tx.get(ref);
+              if (existing.exists()) {
+                if (!equalData(existing.data(), caja)) {
+                  const error = new Error('Existe otro cierre con el mismo ID. Conservá el pendiente y consultá al administrador.');
+                  error.code = 'conflicto-id';
+                  throw error;
+                }
+              } else {
+                tx.set(ref, caja);
               }
             });
-
-            byDni.set(ADMIN_USER.dni, ADMIN_USER);
-            setUsers(Array.from(byDni.values()));
-          },
-          (err) => {
-            console.error("Error leyendo caja_users:", err.code, err.message);
-            setFirestoreError(`Firestore (${err.code}): modo sin conexión/permisos; acceso local activo.`);
-            setUsers((prev) => (prev.length > 0 ? prev : [ADMIN_USER]));
-          }
-        );
-
-        return () => unsubUsers();
-      }, [authReady, authUser, syncTick]);
-
-      // 2. ESCUCHA EN TIEMPO REAL DE CAJAS DESDE FIRESTORE
-      useEffect(() => {
-        if (!authReady) return;
-
-        const unsubCajas = onSnapshot(
-          collection(db, "caja_registros"),
-          (snapshot) => {
-            const listCajas = snapshot.docs.map(doc => doc.data());
-            listCajas.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
-            setCajas(listCajas);
-          },
-          (err) => {
-            console.error("Error leyendo caja_registros:", err.code, err.message);
-            if (err.code === 'permission-denied') {
-              setFirestoreError("Firestore (permission-denied): modo sin conexión/permisos; acceso local activo.");
-            }
-          }
-        );
-
-        return () => unsubCajas();
-      }, [authReady, authUser, syncTick]);
-
-      const handleRegister = async (e) => {
-        e.preventDefault();
-        const dniClean = regForm.dni.trim();
-        const passClean = regForm.password.trim();
-
-        if (!dniClean || !regForm.nombre.trim() || !regForm.apellido.trim() || !passClean) {
-          alert('Por favor completá todos los campos obligatorios');
-          return;
-        }
-
-        if (regForm.password !== regForm.confirmPassword) {
-          alert('Las contraseñas ingresadas no coinciden');
-          return;
-        }
-
-        if (users.some(u => String(u.dni).trim() === dniClean)) {
-          alert('El DNI ya se encuentra registrado');
-          return;
-        }
-        
-        const newUser = { 
-          nombre: regForm.nombre.trim(),
-          apellido: regForm.apellido.trim(),
-          email: regForm.email.trim(),
-          celular: regForm.celular.trim(),
-          dni: dniClean, 
-          password: passClean,
-          role: 'cajero' 
-        };
-
-        try {
-          const res = await persistDocWithFallback("caja_users", newUser.dni, "set", newUser);
-          setUsers((prev) => {
-            const map = new Map(prev.map(u => [u.dni, u]));
-            map.set(newUser.dni, newUser);
-            return Array.from(map.values());
-          });
-          setCurrentUser(newUser);
-          setScreen('cajero');
-          if (!res.synced) {
-            alert('Cuenta creada en modo local. Quedó en cola hasta que Firestore permita escritura.');
+            const remaining = readPending(user.uid).filter(item => String(item.id) !== String(caja.id) || !equalData(item, caja));
+            localStorage.setItem(storageKey(user.uid), JSON.stringify(remaining));
+            refreshPending(user.uid);
           }
         } catch (err) {
-          console.error("Error registrando usuario:", err);
-          alert(`No se pudo guardar el usuario en Firestore (${err.code || 'error'}).`);
+          console.error('Error sincronizando cierres:', err);
+          if (sessionRef.current?.uid === user.uid) setSyncError(errorText(err));
+        } finally {
+          syncRef.current = false;
+          setSyncing(false);
         }
       };
 
-      const handleLogin = (e) => {
-        e.preventDefault();
-        const dniInput = loginForm.dni.trim();
-        const passInput = loginForm.password.trim();
+      const guardarCierreLocal = caja => {
+        const user = sessionRef.current;
+        if (!user || auth.currentUser?.uid !== user.uid) throw new Error('Iniciá sesión de nuevo antes de guardar.');
+        const list = readPending(user.uid);
+        const sameId = list.find(item => String(item.id) === String(caja.id));
+        if (sameId && !equalData(sameId, caja)) throw new Error('ID de cierre repetido. No se modificó el pendiente.');
+        if (!sameId) list.push(caja);
+        localStorage.setItem(storageKey(user.uid), JSON.stringify(list));
+        refreshPending(user.uid);
+        void flushPending(user);
+      };
 
-        if (dniInput === ADMIN_USER.dni && passInput === ADMIN_USER.password) {
-          setCurrentUser(ADMIN_USER);
-          setScreen('admin');
-          return;
+      useEffect(() => {
+        if (!currentUser) return;
+        const online = () => { setRetryVersion(v => v + 1); void flushPending(currentUser); };
+        const offline = () => setSyncError('Sin conexión a Internet. Los cierres nuevos se guardarán localmente.');
+        window.addEventListener('online', online);
+        window.addEventListener('offline', offline);
+        void flushPending(currentUser);
+        return () => {
+          window.removeEventListener('online', online);
+          window.removeEventListener('offline', offline);
+        };
+      }, [currentUser]);
+
+      // Only administrators may list all staff and all cash records.
+      useEffect(() => {
+        if (currentUser?.role !== 'admin') return;
+        const errors = {};
+        const report = (key, err) => {
+          if (err) errors[key] = errorText(err);
+          else delete errors[key];
+          setReadError(Object.values(errors).join(' ') || null);
+        };
+        const unsubUsers = onSnapshot(collection(db, 'caja_users'), snapshot => {
+          const byDni = new Map(snapshot.docs.map(d => [d.id, safeProfile(d.data(), d.id)]));
+          byDni.set(currentUser.dni, currentUser);
+          setUsers(Array.from(byDni.values()));
+          report('users');
+        }, err => report('users', err));
+        const unsubCajas = onSnapshot(collection(db, 'caja_registros'), snapshot => {
+          const list = snapshot.docs.map(d => d.data());
+          list.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
+          setCajas(list);
+          report('cajas');
+        }, err => report('cajas', err));
+        return () => { unsubUsers(); unsubCajas(); };
+      }, [currentUser, retryVersion]);
+
+      const loadAccount = async (fbUser, dni) => {
+        const adminSnap = await getDocFromServer(doc(db, 'caja_admins', fbUser.uid));
+        let user;
+        if (adminSnap.exists() && String(adminSnap.data().dni) === dni) {
+          user = { ...safeProfile(adminSnap.data(), dni), uid: fbUser.uid, role: 'admin' };
+        } else {
+          const userSnap = await getDocFromServer(doc(db, 'caja_users', dni));
+          if (!userSnap.exists() || userSnap.data().uid !== fbUser.uid || userSnap.data().role !== 'cajero') {
+            throw new Error('Cuenta sin perfil vinculado. Contactá al administrador para migrarla.');
+          }
+          if (userSnap.data().activo !== true) throw new Error('Tu cuenta está pendiente de aprobación o desactivada. Contactá al administrador.');
+          user = { ...safeProfile(userSnap.data(), dni), uid: fbUser.uid, role: 'cajero' };
         }
-
-        const user = users.find(u => String(u.dni).trim() === dniInput);
-        if (!user) {
-          alert('DNI no encontrado. Verificá el número o registrate.');
-          return;
-        }
-
-        if (String(user.password).trim() !== passInput) {
-          alert('Contraseña incorrecta.');
-          return;
-        }
-
+        sessionRef.current = user;
+        let localError = null;
+        try { setPendingCount(readPending(user.uid).length); }
+        catch (err) { setPendingCount(0); localError = errorText(err); }
+        setUsers(user.role === 'admin' ? [user] : []);
+        setReadError(null);
+        setSyncError(localError);
+        setLoginForm({dni:'',password:''});
         setCurrentUser(user);
         setScreen(user.role === 'admin' ? 'admin' : 'cajero');
       };
 
-      const handleSaveUserEdit = async (e) => {
+      const handleRegister = async e => {
         e.preventDefault();
-        const updatedUser = {
-          ...editingUser,
-          dni: String(editingUser.dni).trim(),
-          password: String(editingUser.password).trim()
-        };
-
+        if (authBusy) return;
+        const dni = regForm.dni.trim();
+        const password = regForm.password.trim();
+        if (!dniValido(dni) || dni === ADMIN_DNI || !regForm.nombre.trim() || !regForm.apellido.trim() || !regForm.email.trim() || !regForm.celular.trim()) {
+          alert('Revisá el DNI (7 u 8 dígitos) y completá todos los datos.');
+          return;
+        }
+        if (password.length < 6 || regForm.password !== regForm.confirmPassword) {
+          alert('Las contraseñas deben coincidir y tener al menos 6 caracteres.');
+          return;
+        }
+        setAuthBusy(true);
         try {
-          if (editingUser.originalDni && editingUser.originalDni !== updatedUser.dni) {
-            await persistDocWithFallback("caja_users", editingUser.originalDni, "delete");
+          await setPersistence(auth, inMemoryPersistence);
+          let credential;
+          try {
+            credential = await createUserWithEmailAndPassword(auth, authEmail(dni), password);
+          } catch (err) {
+            if (err.code !== 'auth/email-already-in-use') throw err;
+            // Allows a registration to resume if Auth was created but the profile write failed.
+            credential = await signInWithEmailAndPassword(auth, authEmail(dni), password);
           }
-
-          const res = await persistDocWithFallback("caja_users", updatedUser.dni, "set", updatedUser);
-          setUsers((prev) => {
-            const map = new Map(prev.map(u => [u.dni, u]));
-            if (editingUser.originalDni && editingUser.originalDni !== updatedUser.dni) {
-              map.delete(editingUser.originalDni);
-            }
-            map.set(updatedUser.dni, updatedUser);
-            return Array.from(map.values());
-          });
-          setEditingUser(null);
-          alert(res.synced
-            ? 'Datos del cajero actualizados correctamente.'
-            : 'Actualizado en local; quedó en cola por permisos de Firestore.');
+          const newUser = {
+            nombre: regForm.nombre.trim(), apellido: regForm.apellido.trim(),
+            email: regForm.email.trim(), celular: regForm.celular.trim(),
+            dni, uid: credential.user.uid, role: 'cajero', activo: false
+          };
+          await setDoc(doc(db, 'caja_users', dni), newUser);
+          alert('Solicitud registrada. El administrador debe habilitar tu cuenta antes de ingresar.');
+          setRegForm({nombre:'',apellido:'',email:'',dni:'',celular:'',password:'',confirmPassword:''});
+          setScreen('login');
         } catch (err) {
-          console.error("Error actualizando usuario:", err);
-          alert(`Error al actualizar (${err.code || 'error'}).`);
+          alert(errorText(err) + ' Si el DNI ya tenía un perfil antiguo, solicitá su migración al administrador.');
+        } finally {
+          try { await signOut(auth); } catch (err) { console.error(err); }
+          setAuthBusy(false);
         }
       };
 
-      const eliminarUsuario = async (dni) => {
-        const userToDelete = users.find(u => u.dni === dni);
-        if (userToDelete?.role === 'admin') {
-          alert('No podés eliminar la cuenta de Administrador.');
-          return;
-        }
-        if (window.confirm(`¿Estás seguro de eliminar al cajero ${userToDelete?.nombre || ''} ${userToDelete?.apellido || ''}?`)) {
-          try {
-            await persistDocWithFallback("caja_users", dni, "delete");
-            setUsers((prev) => prev.filter(u => u.dni !== dni));
-          } catch (err) {
-            console.error("Error eliminando usuario:", err);
-            alert(`Error al eliminar (${err.code || 'error'}).`);
-          }
-        }
+      const handleLogin = async e => {
+        e.preventDefault();
+        if (authBusy) return;
+        const dni = loginForm.dni.trim();
+        if (!dniValido(dni)) { alert('Ingresá un DNI válido.'); return; }
+        setAuthBusy(true);
+        try {
+          await setPersistence(auth, inMemoryPersistence);
+          const credential = await signInWithEmailAndPassword(auth, authEmail(dni), loginForm.password.trim());
+          await loadAccount(credential.user, dni);
+        } catch (err) {
+          await signOut(auth).catch(console.error);
+          alert(errorText(err));
+        } finally { setAuthBusy(false); }
+      };
+
+      const salir = async () => {
+        if (syncing) { alert('Esperá a que termine el intento de sincronización antes de salir.'); return; }
+        if (pendingCount && !confirm('Hay cierres pendientes guardados en este dispositivo. Se reintentarán al volver a ingresar con la misma cuenta. ¿Salir?')) return;
+        if (cajaActiva?.estado === 'abierta' && !confirm('Hay un turno abierto sin cierre. ¿Salir sin guardarlo?')) return;
+        try {
+          await signOut(auth);
+          sessionRef.current = null;
+          setCurrentUser(null); setScreen('login'); setCajaActiva(null); setShowCargaAnterior(false);
+          setEditingUser(null); setCajas([]); setUsers([]); setReadError(null); setSyncError(null); setPendingCount(0);
+        } catch (err) { alert(errorText(err)); }
+      };
+
+      const handleSaveUserEdit = async e => {
+        e.preventDefault();
+        if (currentUser?.role !== 'admin' || editingUser.role === 'admin') return;
+        try {
+          await updateDoc(doc(db, 'caja_users', editingUser.dni), {
+            nombre: editingUser.nombre.trim(), apellido: editingUser.apellido.trim(),
+            email: editingUser.email.trim(), celular: editingUser.celular.trim()
+          });
+          setEditingUser(null);
+          alert('Datos del cajero actualizados.');
+        } catch (err) { alert(errorText(err)); }
+      };
+
+      const cambiarEstadoUsuario = async u => {
+        if (currentUser?.role !== 'admin' || !u.uid || u.role === 'admin') return;
+        if (!confirm(u.activo ? '¿Desactivar el acceso de este cajero?' : '¿Confirmás la identidad y habilitás a este cajero?')) return;
+        try { await updateDoc(doc(db, 'caja_users', u.dni), {activo: !u.activo}); }
+        catch (err) { alert(errorText(err)); }
       };
 
       const abrirCaja = () => {
@@ -459,6 +386,8 @@
       };
 
       const cerrarCaja = async () => {
+        if (!cajaActiva || cajaActiva.estado !== 'abierta' || saveLock.current) return;
+        saveLock.current = true;
         const ahora = new Date();
         const ingresosNum = {
           efectivo: Number(ingresos.efectivo) || 0,
@@ -481,20 +410,13 @@
         };
 
         try {
-          const res = await persistDocWithFallback("caja_registros", cajaFinalizada.id.toString(), "set", cajaFinalizada);
-          setCajas((prev) => {
-            const next = [cajaFinalizada, ...prev.filter(c => c.id !== cajaFinalizada.id)];
-            next.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
-            return next;
-          });
+          guardarCierreLocal(cajaFinalizada);
           setCajaActiva(cajaFinalizada);
-          alert(res.synced
-            ? 'Caja cerrada con éxito y sincronizada en tiempo real.'
-            : 'Caja cerrada en local; quedó pendiente de sincronizar por permission-denied.');
+          alert('Caja guardada en este dispositivo. Se sincronizará con Firebase; el aviso superior indica los pendientes.');
         } catch (err) {
           console.error("Error cerrando caja:", err);
-          alert(`No se pudo sincronizar el cierre en Firestore (${err.code || 'error'}).`);
-        }
+          alert('No se pudo guardar el cierre localmente. Conservá el turno abierto y reintentá. ' + errorText(err));
+        } finally { saveLock.current = false; }
       };
 
       // Funciones para carga de caja de día anterior (Exclusivo Admin)
@@ -575,15 +497,8 @@
         };
 
         try {
-          const res = await persistDocWithFallback("caja_registros", nuevaCajaAnterior.id.toString(), "set", nuevaCajaAnterior);
-          setCajas((prev) => {
-            const next = [nuevaCajaAnterior, ...prev.filter(c => c.id !== nuevaCajaAnterior.id)];
-            next.sort((a, b) => (b.timestamp || b.id) - (a.timestamp || a.id));
-            return next;
-          });
-          alert(res.synced
-            ? 'Caja del período anterior cargada y sincronizada correctamente.'
-            : 'Caja guardada en local; quedó pendiente por permission-denied.');
+          guardarCierreLocal(nuevaCajaAnterior);
+          alert('Caja anterior guardada en este dispositivo. Verificá que no queden cierres pendientes de sincronizar.');
           setCajaAnteriorForm({
             fecha: '',
             horaApertura: '08:00',
@@ -601,16 +516,21 @@
           setShowCargaAnterior(false);
         } catch (err) {
           console.error("Error guardando caja anterior:", err);
-          alert(`No se pudo guardar en Firestore (${err.code || 'error'}).`);
+          alert('No se pudo guardar el cierre localmente. No se borraron los datos del formulario. ' + errorText(err));
         }
       };
 
       const eliminarCaja = async (id) => {
+        try {
+          if (readPending(currentUser.uid).some(c => String(c.id) === String(id))) {
+            alert('Este cierre todavía está en la cola local. Sincronizalo antes de eliminarlo.');
+            return;
+          }
+        } catch (err) { alert(errorText(err)); return; }
         const confirmar = window.confirm('¿Estás seguro de que querés eliminar esta caja? Esta acción afectará a todos los dispositivos.');
         if (confirmar) {
           try {
-            await persistDocWithFallback("caja_registros", id.toString(), "delete");
-            setCajas((prev) => prev.filter(c => c.id !== id));
+            await deleteDoc(doc(db, "caja_registros", id.toString()));
             if (cajaActiva && cajaActiva.id === id) {
               setCajaActiva(null);
             }
@@ -695,7 +615,7 @@
                 <span className="bg-slate-700/60 px-3 py-1 rounded-full border border-slate-600 text-slate-300">
                   <i className="fa-solid fa-user me-1 text-cyan-400"></i> {currentUser.nombre} <span className="text-xs uppercase font-bold text-cyan-400 ms-1">({currentUser.role})</span>
                 </span>
-                <button onClick={() => { setCurrentUser(null); setScreen('login'); setCajaActiva(null); setShowCargaAnterior(false); }} className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 px-3 py-1 rounded-lg transition font-medium">
+                <button onClick={salir} className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 px-3 py-1 rounded-lg transition font-medium">
                   <i className="fa-solid fa-right-from-bracket me-1"></i> Salir
                 </button>
               </div>
@@ -704,22 +624,15 @@
 
           {/* Main Content */}
           <main className="flex-grow p-4 max-w-5xl mx-auto w-full">
-            {firestoreError && (
-              <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-xl text-xs mb-4 print:hidden flex flex-wrap items-center justify-between gap-3">
-                <span>
-                  <i className="fa-solid fa-triangle-exclamation me-1.5"></i> {firestoreError}
-                  {pendingOps.length > 0 && (
-                    <strong className="ms-2 text-amber-300">({pendingOps.length} pendiente{pendingOps.length === 1 ? '' : 's'})</strong>
-                  )}
-                </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await flushPendingOps();
-                    setSyncTick((t) => t + 1);
-                  }}
-                  className="bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 border border-amber-400/40 px-3 py-1 rounded-lg font-semibold transition"
-                >
+            {(readError || syncError || pendingCount > 0 || syncing) && (
+              <div className="bg-amber-500/15 border border-amber-500/40 text-amber-200 px-4 py-2.5 rounded-xl text-sm mb-4 print:hidden" role="status">
+                <i className="fa-solid fa-triangle-exclamation me-1.5"></i>
+                {readError && <div>{readError} No se garantiza que el histórico esté completo.</div>}
+                {syncError && <div>{syncError}</div>}
+                {pendingCount > 0 && <div>{pendingCount} cierre(s) pendiente(s), guardados en este dispositivo. El histórico muestra solo cajas recibidas de Firestore.</div>}
+                {syncing && <div>Sincronizando…</div>}
+                <button disabled={syncing} onClick={() => { setRetryVersion(v => v + 1); void flushPending(); }}
+                  className="mt-2 bg-amber-500/20 border border-amber-500/40 px-3 py-2 rounded-lg disabled:opacity-50">
                   Reintentar sync
                 </button>
               </div>
@@ -766,8 +679,8 @@
                       </button>
                     </div>
                   </div>
-                  <button type="submit" className="w-full bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-cyan-500/20 transition duration-200">
-                    Ingresar a la Plataforma
+                  <button type="submit" disabled={authBusy} className="w-full disabled:opacity-50 bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-cyan-500/20 transition duration-200">
+                    {authBusy ? "Ingresando…" : "Ingresar a la Plataforma"}
                   </button>
                 </form>
 
@@ -776,7 +689,7 @@
                   <div className="relative flex justify-center text-xs uppercase"><span className="bg-slate-800 px-3 text-slate-400 font-semibold">O</span></div>
                 </div>
 
-                <button onClick={() => setScreen('register')} className="w-full bg-slate-900/60 hover:bg-slate-900 text-slate-300 border border-slate-700 py-3 rounded-xl font-semibold transition text-sm">
+                <button disabled={authBusy} onClick={() => setScreen('register')} className="w-full bg-slate-900/60 hover:bg-slate-900 text-slate-300 border border-slate-700 py-3 rounded-xl font-semibold transition text-sm">
                   Registrarse como Nuevo Cajero
                 </button>
               </div>
@@ -787,7 +700,7 @@
               <div className="bg-slate-800 border border-slate-700 p-8 rounded-2xl shadow-2xl max-w-md mx-auto mt-6">
                 <img src="logo.png" alt="Logo" className="h-12 mx-auto mb-2 object-contain" />
                 <h2 className="text-2xl font-bold mb-1 text-center text-cyan-400">Registro de Cajero</h2>
-                <p className="text-xs text-slate-400 text-center mb-6">Completá tus datos para obtener acceso al sistema</p>
+                <p className="text-xs text-slate-400 text-center mb-6">Completá tus datos. El administrador deberá aprobar tu acceso.</p>
                 
                 <form onSubmit={handleRegister} className="space-y-4">
                   <div className="grid grid-cols-2 gap-3">
@@ -852,11 +765,11 @@
                       </button>
                     </div>
                   </div>
-                  <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-emerald-600/20 transition mt-2">
-                    Crear Cuenta y Entrar
+                  <button type="submit" disabled={authBusy} className="w-full disabled:opacity-50 bg-emerald-600 hover:bg-emerald-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-emerald-600/20 transition mt-2">
+                    {authBusy ? "Registrando…" : "Solicitar acceso"}
                   </button>
                 </form>
-                <button onClick={() => setScreen('login')} className="w-full mt-4 text-xs text-cyan-400 hover:underline text-center block">
+                <button disabled={authBusy} onClick={() => setScreen('login')} className="w-full mt-4 text-xs text-cyan-400 hover:underline text-center block">
                   Volver al inicio de sesión
                 </button>
               </div>
@@ -1420,7 +1333,7 @@
                           </div>
                           <div>
                             <label className="block text-xs font-semibold text-slate-300 mb-1">DNI:</label>
-                            <input type="text" required value={editingUser.dni} onChange={e => setEditingUser({...editingUser, dni: e.target.value})} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-cyan-500 text-slate-200" />
+                            <input type="text" readOnly value={editingUser.dni} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-cyan-500 text-slate-200" />
                           </div>
                           <div>
                             <label className="block text-xs font-semibold text-slate-300 mb-1">Correo Electrónico:</label>
@@ -1430,10 +1343,7 @@
                             <label className="block text-xs font-semibold text-slate-300 mb-1">Celular:</label>
                             <input type="tel" required value={editingUser.celular} onChange={e => setEditingUser({...editingUser, celular: e.target.value})} className="w-full bg-slate-900 border border-slate-700 p-2.5 rounded-xl text-sm outline-none focus:border-cyan-500 text-slate-200" />
                           </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1">Contraseña de acceso:</label>
-                            <input type="text" required value={editingUser.password} onChange={e => setEditingUser({...editingUser, password: e.target.value})} className="w-full bg-slate-900 border border-amber-500/40 p-2.5 rounded-xl text-sm font-mono text-amber-300 outline-none" />
-                          </div>
+                          <p className="text-xs text-slate-400">El DNI y las contraseñas se administran mediante Firebase Authentication.</p>
                           <div className="md:col-span-2 flex justify-end gap-2 mt-2">
                             <button type="submit" className="bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-2.5 rounded-xl font-bold text-sm transition">
                               <i className="fa-solid fa-floppy-disk me-1.5"></i> Guardar Cambios
@@ -1450,7 +1360,7 @@
                             <th className="p-3.5">Cajero / Nombre</th>
                             <th className="p-3.5">DNI</th>
                             <th className="p-3.5">Contacto</th>
-                            <th className="p-3.5">Contraseña</th>
+                            <th className="p-3.5">Acceso</th>
                             <th className="p-3.5">Rol</th>
                             <th className="p-3.5 text-center">Acciones</th>
                           </tr>
@@ -1464,7 +1374,7 @@
                                 <div className="text-slate-300">{u.email}</div>
                                 <div>{u.celular}</div>
                               </td>
-                              <td className="p-3.5 font-mono text-xs text-cyan-400 bg-slate-900/80 border border-slate-700 px-2.5 py-1 rounded-lg inline-block mt-1">{u.password}</td>
+                              <td className="p-3.5 text-xs">{u.role === 'admin' ? 'Activo' : !u.uid ? 'Migración pendiente' : u.activo ? 'Activo' : 'Pendiente / desactivado'}</td>
                               <td className="p-3.5">
                                 <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${u.role === 'admin' ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-slate-700 text-slate-300'}`}>
                                   {u.role === 'admin' ? 'Administrador' : 'Cajero'}
@@ -1476,9 +1386,9 @@
                                     <button onClick={() => setEditingUser({ ...u, originalDni: u.dni })} className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
                                       <i className="fa-solid fa-pen me-1"></i> Editar
                                     </button>
-                                    <button onClick={() => eliminarUsuario(u.dni)} className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
-                                      <i className="fa-solid fa-user-minus me-1"></i> Eliminar
-                                    </button>
+                                    {u.uid && <button onClick={() => cambiarEstadoUsuario(u)} className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-2.5 py-1 rounded-lg text-xs font-semibold transition">
+                                      {u.activo ? 'Desactivar' : 'Habilitar'}
+                                    </button>}
                                   </div>
                                 ) : (
                                   <span className="text-xs text-slate-500 italic">Cuenta Principal</span>

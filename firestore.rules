@@ -1,0 +1,73 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function validDni(dni) {
+      return dni is string && dni.matches('^[0-9]{7,8}$');
+    }
+    function hasDni(dni) {
+      return signedIn() && validDni(dni)
+        && request.auth.token.email == dni + '@controlcaja.invalid';
+    }
+    function isAdmin() {
+      return hasDni('31093372')
+        && exists(/databases/$(database)/documents/caja_admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/caja_admins/$(request.auth.uid)).data.dni == '31093372';
+    }
+    function activeCashier(dni) {
+      return hasDni(dni)
+        && exists(/databases/$(database)/documents/caja_users/$(dni))
+        && get(/databases/$(database)/documents/caja_users/$(dni)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/caja_users/$(dni)).data.role == 'cajero'
+        && get(/databases/$(database)/documents/caja_users/$(dni)).data.activo == true;
+    }
+
+    // Console/Admin SDK provisioning only. Never grant admin from client registration.
+    match /caja_admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+    match /caja_users/{dni} {
+      allow list: if isAdmin();
+      allow get: if isAdmin() || (hasDni(dni) && resource.data.uid == request.auth.uid);
+      allow create: if hasDni(dni) && dni != '31093372'
+        && request.resource.data.keys().hasAll(['dni','uid','nombre','apellido','email','celular','role','activo'])
+        && request.resource.data.keys().hasOnly(['dni','uid','nombre','apellido','email','celular','role','activo'])
+        && request.resource.data.dni == dni
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.nombre is string
+        && request.resource.data.apellido is string
+        && request.resource.data.email is string
+        && request.resource.data.celular is string
+        && request.resource.data.role == 'cajero'
+        && request.resource.data.activo == false;
+      allow update: if isAdmin() && resource.data.role == 'cajero'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nombre','apellido','email','celular','activo'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['activo'])
+            || (request.resource.data.activo is bool && resource.data.uid is string));
+      allow delete: if false;
+    }
+    match /caja_registros/{id} {
+      allow list: if isAdmin();
+      // A transaction must be able to check that an ID does not exist. No data is
+      // exposed by a missing document. Existing records remain owner/admin-only.
+      allow get: if isAdmin() || (signedIn() &&
+        (!exists(/databases/$(database)/documents/caja_registros/$(id))
+          || activeCashier(resource.data.dni)));
+      allow create: if request.resource.data.estado == 'cerrada'
+        && (isAdmin() || (
+          activeCashier(request.resource.data.dni)
+          && !request.resource.data.keys().hasAny(['cargaManualAdmin'])
+          && request.resource.data.id is int
+          && request.resource.data.totalIngresos is number
+          && request.resource.data.totalGastos is number
+          && request.resource.data.saldoNeto == request.resource.data.totalIngresos - request.resource.data.totalGastos
+        ));
+      // Closures are immutable; only the administrator can explicitly delete.
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+  }
+}
